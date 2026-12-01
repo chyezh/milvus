@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 )
 
 // Client exposes QueryView query client domains.
@@ -180,9 +181,17 @@ func (c *legacyClient) MaxRetries() int {
 
 func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (result *LegacySearchResult, err error) {
 	defer func() { err = ToMilvusError(err) }()
+	var partialRatio *float64
+	if !req.Req.GetIsIterator() {
+		ratio := paramtable.Get().QueryNodeCfg.PartialResultRequiredDataRatio.GetAsFloat()
+		if ratio >= 0 && ratio < 1 {
+			partialRatio = &ratio
+		}
+	}
 	// Adaptive attempts buffer results until a winner is selected. Streaming
 	// does not yet implement the same selection and feedback lifecycle.
-	if req.AllowStreaming {
+	// Partial Search must validate coverage before publishing any rows.
+	if req.AllowStreaming && partialRatio == nil {
 		cfg := c.shardClient.replicaSelectionConfig()
 		if !cfg.LatencyWeighted && !cfg.HedgeEnabled {
 			return c.searchStream(ctx, req, req.ReduceStreamChunkBytes)
@@ -202,6 +211,7 @@ func (c *legacyClient) Search(ctx context.Context, req *LegacySearchRequest) (re
 		g.Go(func() error {
 			plan, err := c.shardClient.Search(gCtx, &ShardSearchRequest{
 				TotalChannelNum: int32(len(vchannels)),
+				partialRatio:    partialRatio,
 				VChannel:        vchannels[i],
 				Req:             req.Req,
 				MVCC:            req.MVCC,

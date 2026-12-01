@@ -206,8 +206,8 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 			}
 			assignments[node][info.PartitionID] = append(assignments[node][info.PartitionID], segment)
 		}
-		builders[id] = qviews.NewQueryViewAtCoordBuilder(id.ReplicaID, syntheticDataView(cfg, data.DataVersion, data.Shard(id.VChannel)), id.VChannel).
-			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).SetSchemaVersion(stat.UpSchemaVersion).
+		builders[id] = placementBuilder(cfg.CollectionID, id, data.DataVersion, stat.UpSchemaVersion, data.Shard(id.VChannel)).
+			SetAssignments(assignments).SetLoadInfoVersion(pl.ConfigVersion).
 			SetPreparationPriority(priorities.preparationPriority(id))
 	}
 	for id, builder := range builders {
@@ -220,7 +220,7 @@ func (b *DefaultBalancer) MoveSegments(ctx context.Context, cfg *loadmgr.LoadCon
 		if err := manager.AddPreparing(ctx, builder); err != nil {
 			return nil, err
 		}
-		moves[id].Version = qviews.FromProtoQueryViewVersion(builder.Build().GetMeta().GetVersion())
+		moves[id].Version = qviews.FromProtoQueryViewVersion(builder.BuildMeta().GetVersion())
 	}
 	return moves, nil
 }

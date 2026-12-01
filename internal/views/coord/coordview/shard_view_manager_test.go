@@ -72,6 +72,8 @@ type stubDataViewRef struct {
 	version qviews.DataVersion
 }
 
+func (stubDataViewRef) Shard(string) (*viewpb.DataViewOfShard, int32) { return nil, 0 }
+
 func (r stubDataViewRef) DataView() *viewpb.DataViewOfCollection { return nil }
 
 func (r stubDataViewRef) Version() *viewpb.DataVersion {

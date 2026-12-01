@@ -1057,6 +1057,15 @@ func (r *dataViewRef) DataView() *viewpb.DataViewOfCollection {
 	return canonicalDataViewClone(r.entry.view)
 }
 
+func (r *dataViewRef) Shard(vchannel string) (*viewpb.DataViewOfShard, int32) {
+	for _, shard := range r.entry.view.Shards {
+		if shard.Vchannel == vchannel {
+			return shard, r.entry.view.SchemaVersion
+		}
+	}
+	return nil, r.entry.view.SchemaVersion
+}
+
 func (r *dataViewRef) Version() *viewpb.DataVersion {
 	if r == nil || r.entry == nil {
 		return nil

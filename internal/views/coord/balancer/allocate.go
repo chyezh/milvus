@@ -6,7 +6,6 @@ import (
 
 	"github.com/milvus-io/milvus/internal/views/coord/loadmgr"
 	"github.com/milvus-io/milvus/internal/views/qviews"
-	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
 type allocationResult struct {
@@ -108,26 +107,16 @@ func allocate(p *planningContext, shardID qviews.ShardID, baseRows map[int64]int
 // shares immutable segment metadata; no native DataView protobuf is needed.
 func (r *allocationResult) materialize(p *planningContext, shardID qviews.ShardID) *qviews.QueryViewAtCoordBuilder {
 	assignments := make(map[int64]map[int64][]int64)
-	manifests := make(map[int64]int64, len(r.entries))
 	for _, segment := range r.entries {
 		node := r.assignments[segment.SegmentID]
 		if assignments[node] == nil {
 			assignments[node] = make(map[int64][]int64)
 		}
 		assignments[node][segment.PartitionID] = append(assignments[node][segment.PartitionID], segment.SegmentID)
-		manifests[segment.SegmentID] = segment.ManifestVersion
-	}
-	stats := make(map[int64]int64, len(r.shard.Partitions))
-	for _, partition := range r.shard.Partitions {
-		stats[partition.PartitionID] = partition.PartitionStatsVersion
 	}
 	dataVersion, _ := p.DataVersionForCollection(r.collectionID)
-	return qviews.NewQueryViewAtCoordBuilderFromMetadata(shardID, qviews.QueryViewBuilderMetadata{
-		CollectionID: r.collectionID, DataVersion: dataVersion,
-		SchemaVersion:               p.SchemaVersion(r.collectionID),
-		TransformStartAfterTimetick: r.shard.TransformStartAfterTimetick(),
-		SegmentManifestVersions:     manifests, PartitionStatsVersions: stats,
-	}).SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
+	return placementBuilder(r.collectionID, shardID, dataVersion, p.SchemaVersion(r.collectionID), r.shard).
+		SetAssignments(assignments).SetLoadInfoVersion(p.ConfigVersion(r.collectionID)).
 		SetPreparationPriority(p.preparationPriority(shardID))
 }
 
@@ -150,49 +139,16 @@ func findReplica(cfg *loadmgr.LoadConfig, replicaID int64) *loadmgr.ReplicaAssig
 	return nil
 }
 
-// syntheticDataView constructs the minimal DataViewOfCollection the builder
-// needs from the native shard snapshot. Only DataVersion, CollectionId, and
-// the target shard are populated — the builder does not look at other shards.
-// The native structure is decoupled from the viewpb wire format, so the shard
-// is re-materialized as proto here at the builder boundary, retaining the
-// runtime transform frontier and the exact segment materialization metadata.
-func syntheticDataView(
-	cfg *loadmgr.LoadConfig,
-	dv qviews.DataVersion,
-	shard *ShardDataView,
-) *viewpb.DataViewOfCollection {
-	return &viewpb.DataViewOfCollection{
-		CollectionId: cfg.CollectionID,
-		DataVersion:  dv.IntoProto(),
-		Shards:       []*viewpb.DataViewOfShard{shardDataViewToProto(shard)},
-	}
-}
-
-// shardDataViewToProto converts a native shard snapshot back to the viewpb
-// wire form, including the coverage and materialization metadata consumed by
-// QueryViewAtCoordBuilder.
-func shardDataViewToProto(shard *ShardDataView) *viewpb.DataViewOfShard {
-	if shard == nil {
-		return nil
-	}
-	protoShard := &viewpb.DataViewOfShard{
-		Vchannel:                             shard.VChannel,
-		GrowingTransformStartAfterTimetick:   shard.GrowingTransformStartAfterTimetick,
-		CompactedTransformStartAfterTimetick: shard.CompactedTransformStartAfterTimetick,
-		Partitions:                           make([]*viewpb.DataViewOfPartition, 0, len(shard.Partitions)),
-	}
-	for _, partition := range shard.Partitions {
-		protoPartition := &viewpb.DataViewOfPartition{
-			PartitionStatsVersion: partition.PartitionStatsVersion,
-			PartitionId:           partition.PartitionID,
-			SegmentIds:            make([]int64, 0, len(partition.Segments)),
+func placementBuilder(collectionID int64, id qviews.ShardID, dv qviews.DataVersion, schema int32, shard *ShardDataView) *qviews.QueryViewAtCoordBuilder {
+	return qviews.NewPlacementBuilder(collectionID, id, dv, schema, func() qviews.ShardBindings {
+		manifests := make(map[int64]int64, shard.SegmentCount)
+		stats := make(map[int64]int64, len(shard.Partitions))
+		for _, part := range shard.Partitions {
+			stats[part.PartitionID] = part.PartitionStatsVersion
+			for _, seg := range part.Segments {
+				manifests[seg.SegmentID] = seg.ManifestVersion
+			}
 		}
-		for _, segment := range partition.Segments {
-			protoPartition.SegmentIds = append(protoPartition.SegmentIds, segment.SegmentID)
-			protoPartition.SegmentManifestVersions = append(protoPartition.SegmentManifestVersions, segment.ManifestVersion)
-			protoPartition.SegmentTransformStartAfterTimeticks = append(protoPartition.SegmentTransformStartAfterTimeticks, segment.TransformStartAfterTimetick)
-		}
-		protoShard.Partitions = append(protoShard.Partitions, protoPartition)
-	}
-	return protoShard
+		return qviews.ShardBindings{TransformStartAfterTimetick: shard.TransformStartAfterTimetick(), SegmentManifests: manifests, PartitionStats: stats}
+	})
 }

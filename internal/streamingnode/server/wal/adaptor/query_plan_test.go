@@ -264,6 +264,25 @@ func TestQueryPlanReturnsOptimizerSummarySeparately(t *testing.T) {
 			require.Nil(t, response.GetExecutionSummary())
 		}
 	}
+	view.QueryNode[0].Partitions[0].SegmentRowCounts = []int64{90}
+	view.QueryNode[1].Partitions[0].SegmentRowCounts = []int64{10}
+	for _, requested := range []bool{false, true} {
+		resp, err := w.GetQueryPlan(t.Context(), &viewpb.GetQueryPlanRequest{
+			ShardId:               qviews.NewShardIDFromQVMeta(view.Meta).IntoProto(),
+			Mvcc:                  &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: &viewpb.QueryPlanMVCC{GrowingTimetick: 1}},
+			Request:               &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{CollectionID: 1, PartitionIDs: []int64{10}}},
+			RequestSearchCoverage: requested,
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Plan.WorkNodes, 1)
+		if requested {
+			require.EqualValues(t, 100, resp.Plan.TotalSealedRows)
+			require.Equal(t, []int64{90}, resp.Plan.WorkNodes[0].SearchRows)
+		} else {
+			require.Zero(t, resp.Plan.TotalSealedRows)
+			require.Empty(t, resp.Plan.WorkNodes[0].SearchRows)
+		}
+	}
 }
 
 func TestQueryPlanPartitionSelectionAndSummary(t *testing.T) {

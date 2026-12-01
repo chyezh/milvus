@@ -62,6 +62,9 @@ func FilterSelectedSegments(view *viewpb.QueryViewOfQueryNode, selection *viewpb
 				continue
 			}
 			selected.SegmentIds = append(selected.SegmentIds, id)
+			if len(part.SegmentRowCounts) == len(part.SegmentIds) {
+				selected.SegmentRowCounts = append(selected.SegmentRowCounts, part.SegmentRowCounts[i])
+			}
 			if i < len(part.GetSegmentManifestVersions()) {
 				selected.SegmentManifestVersions = append(selected.SegmentManifestVersions, part.GetSegmentManifestVersions()[i])
 			}

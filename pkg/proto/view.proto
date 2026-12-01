@@ -176,6 +176,8 @@ message QueryViewOfPartition {
     // Minimum physical base version required before this view reports Ready.
     // Parallel to segment_ids; zero preserves legacy metadata resolution.
     repeated int64 segment_manifest_versions = 4 [packed = true];
+    // Physical rows from the exact DataVersion, parallel to segment_ids. Empty if unknown.
+    repeated int64 segment_row_counts = 5 [packed = true];
 }
 
 // SyncRequest carries an atomic state-machine input or closes the stream.
@@ -247,6 +249,8 @@ enum ViewCode {
 message ViewError {
     ViewCode code = 1;
     string cause  = 2;
+    // Set only by QN admission when the requested view is absent or still preparing.
+    bool view_not_loaded = 3;
 }
 
 //
@@ -272,6 +276,8 @@ message QueryPlanWorkNode {
     SegmentSelection segment_selection = 3;
     // Positional, parallel to hybrid subrequests. Each entry is explicit.
     repeated SegmentSelection sub_selections = 4;
+    // Selected physical rows per search leg. -1 means no selected segment.
+    repeated int64 search_rows = 5 [packed = true];
 }
 
 // Selection is relative to the existing View/request scope. All and None carry
@@ -318,6 +324,7 @@ service QueryPlanService {
 }
 
 message GetQueryPlanRequest {
+    bool request_search_coverage = 10;
     int64 collection_id = 1;
     ShardID shard_id = 2;
     // Mutually exclusive MVCC source:
@@ -395,6 +402,8 @@ message GrowingInlineResponse {
 // The plan is reusable — Proxy can issue multiple Phase 2 calls (search + requery)
 // against the same plan as long as the view version remains valid.
 message QueryPlan {
+    // Positive only with a complete set of exact sealed row counts.
+    int64 total_sealed_rows = 9;
     QueryViewVersion version = 1;
     ShardID shard_id = 2;
     QueryPlanMVCC mvcc = 3;

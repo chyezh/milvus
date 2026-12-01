@@ -38,6 +38,12 @@ var (
 			Help:      "counter of nq of received search and query requests",
 		}, []string{nodeIDLabelName, queryTypeLabelName, databaseLabelName, collectionName})
 
+	// ProxyPartialSearchCount counts successful tasks that accepted an incomplete QueryView.
+	ProxyPartialSearchCount = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: milvusNamespace, Subsystem: typeutil.ProxyRole,
+		Name: "partial_search_count", Help: "Successful QueryView searches with at least one omitted QueryNode",
+	})
+
 	// ProxySearchVectors records the number of vectors searched successfully.
 	// rg is empty for requests not scoped by a hook.
 	ProxySearchVectors = newCollectionCounterVec(
@@ -521,6 +527,7 @@ var (
 // RegisterProxy registers Proxy metrics
 func RegisterProxy(registry *prometheus.Registry) {
 	registry.MustRegister(ProxyReceivedNQ)
+	registry.MustRegister(ProxyPartialSearchCount)
 	registry.MustRegister(ProxySearchVectors)
 	registry.MustRegister(ProxyInsertVectors)
 	registry.MustRegister(ProxyUpsertVectors)

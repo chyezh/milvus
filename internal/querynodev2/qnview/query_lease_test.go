@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus/internal/views/qviews"
+	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 )
 
@@ -60,4 +61,28 @@ func TestQNHandler_QueryViewLeaseDefersSegmentRelease(t *testing.T) {
 	assert.Equal(t, 1, mgr.releasedCount())
 	mgr.invokeReleaseCallback(key)
 	assert.Equal(t, qviews.QueryViewStateDropped, rc.last().State())
+}
+
+func TestPartialSearchAdmissionReason(t *testing.T) {
+	mgr := newMockSegmentManager()
+	h := NewQNQueryViewHandler(mgr)
+	view := newPreparingQNView(1, 1)
+	key := view.QueryViewKey()
+	check := func(version qviews.QueryViewVersion) {
+		_, err := h.AcquireReadyView(t.Context(), key.ShardID, version)
+		require.Error(t, err)
+		reason := viewerror.AsViewError(err)
+		require.True(t, reason.ViewNotLoaded)
+		decoded := viewerror.AsViewError(viewerror.ConvertViewError("SearchOnView", viewerror.NewGRPCStatusFromViewError(reason).Err()))
+		require.True(t, decoded.ViewNotLoaded)
+	}
+	check(key.QueryViewVersion)
+	h.ApplyViews([]handler.ApplyView{{View: view}})
+	check(key.QueryViewVersion)
+	check(qviews.QueryViewVersion{QueryVersion: 123})
+	request, _ := mgr.getAcquired(key)
+	request.OnReady(map[int64][]int64{10: {1000, 1001}, 20: {2000}})
+	lease, err := h.AcquireReadyView(t.Context(), key.ShardID, key.QueryViewVersion)
+	require.NoError(t, err)
+	lease.Release()
 }

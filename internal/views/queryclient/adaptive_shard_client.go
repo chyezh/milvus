@@ -56,6 +56,7 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 		var stage twoStageSearch
 		client := *s
 		client.queryServiceClient = &observedViewQueryService{ViewQueryServiceClient: s.queryServiceClient, observation: observation}
+		searchNode := client.searchOnNode(&stage)
 		return &adaptiveShardAttempt{
 			params: &shardExecParams{
 				collectionID: req.Req.CollectionID, consistencyLevel: req.Req.ConsistencyLevel,
@@ -63,20 +64,22 @@ func (s *shardViewQueryClient) searchWithReplicaSelection(ctx context.Context, r
 				buildPlanReq: func(shard qviews.ShardID) *viewpb.GetQueryPlanRequest {
 					request := proto.Clone(req.Req).(*internalpb.SearchRequest)
 					return &viewpb.GetQueryPlanRequest{
-						CollectionId: request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
+						RequestSearchCoverage: req.partialRatio != nil,
+						CollectionId:          request.CollectionID, ShardId: shard.IntoProto(), PartitionIds: request.PartitionIDs,
 						Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: request},
 					}
+				},
+				partialSearch: func(ctx context.Context, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
+					return executePartialSearch(ctx, plan, shard, *req.partialRatio, searchNode, func(_ qviews.ShardID, response *viewpb.SearchOnViewResponse) error {
+						responses = append(responses, response)
+						return nil
+					})
 				},
 				beforeDispatch: func(ctx context.Context, response *viewpb.GetQueryPlanResponse, shard qviews.ShardID) error {
 					return client.prepareTwoStageSearch(ctx, response, shard, req.TotalChannelNum, &stage)
 				},
 				dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shard qviews.ShardID) error {
-					response, err := client.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-						ExecutionOptions: stage.options, LegacyReq: legacySearchRequestForNode(plan, node),
-						SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-						SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-						ShardId:          shard.IntoProto(), Version: plan.Version, Mvcc: plan.GetMvcc(),
-					})
+					response, err := searchNode(ctx, node, plan, shard)
 					if err != nil {
 						return err
 					}

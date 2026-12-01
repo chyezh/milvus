@@ -157,6 +157,8 @@ type SegmentStats struct {
 // DataView / SegmentStats data. The referenced structures are shared,
 // read-only snapshots; modification corrupts the Manager's state.
 type DataViewRef interface {
+	// Shard borrows one immutable shard and its certified read schema for the reference lifetime.
+	Shard(vchannel string) (*viewpb.DataViewOfShard, int32)
 	// DataView returns the referenced proto DataView snapshot.
 	DataView() *viewpb.DataViewOfCollection
 	// Version returns the DataVersion of the referenced DataView.

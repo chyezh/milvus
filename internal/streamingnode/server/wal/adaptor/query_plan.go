@@ -271,7 +271,10 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 		}
 	}
 	search := plan.GetLegacySearchRequest()
-	if search != nil && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
+	if search != nil && req.GetRequestSearchCoverage() {
+		qviews.SetSearchCoverage(plan, lease.View)
+	}
+	if search != nil && plan.GetTotalSealedRows() == 0 && !search.GetIsAdvanced() && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, math.MaxInt) {
 		count := queryPlanSealedSegmentCount(plan, lease.View)
 		if count > 0 && optimizers.ShouldUseTwoStageSearch(&querypb.SearchRequest{Req: search}, int(count)) {
 			response.ClientOptimizeInfo = &viewpb.QueryPlanClientOptimizeInfo{}

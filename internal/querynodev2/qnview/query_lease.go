@@ -28,7 +28,9 @@ func (h *QNQueryViewHandler) AcquireReadyView(ctx context.Context, shardID qview
 	shard := h.shards[shardID]
 	h.mu.Unlock()
 	if shard == nil {
-		return nil, viewerror.NewViewNotFound("query view %s is not found", shardID.String())
+		err := viewerror.NewViewNotFound("query view %s is not found", shardID.String())
+		err.ViewNotLoaded = true
+		return nil, err
 	}
 	return shard.acquireReadyView(ctx, version)
 }
@@ -44,10 +46,14 @@ func (s *qnShardView) acquireReadyView(ctx context.Context, version qviews.Query
 
 	entry, exists := s.views[version]
 	if !exists {
-		return nil, viewerror.NewViewNotFound("query view %s is not found", version.String())
+		err := viewerror.NewViewNotFound("query view %s is not found", version.String())
+		err.ViewNotLoaded = true
+		return nil, err
 	}
 	if entry.sm.State() != qviews.QueryViewStateReady {
-		return nil, viewerror.NewViewInvalidated("query view %s is not ready, current state is %s", version.String(), entry.sm.State().String())
+		err := viewerror.NewViewInvalidated("query view %s is not ready, current state is %s", version.String(), entry.sm.State().String())
+		err.ViewNotLoaded = entry.sm.State() == qviews.QueryViewStatePreparing
+		return nil, err
 	}
 	entry.queryRefs++
 	view := proto.Clone(entry.View.IntoProto()).(*viewpb.QueryViewOfShard)

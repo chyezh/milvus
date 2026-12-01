@@ -19,6 +19,7 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		transformStartAfterTimetick: m.GetTransformStartAfterTimetick(),
 		loadInfoVersion:             m.GetLoadInfoVersion(), schemaVersion: m.GetSchemaVersion(),
 		assignments: make(map[int64]map[int64][]int64), segmentManifestVersions: make(map[int64]int64),
+		segmentRows:   make(map[int64]int64),
 		streamingNode: proto.Clone(view.GetStreamingNode()).(*viewpb.QueryViewOfStreamingNode),
 	}
 	if m.Control != nil {
@@ -29,6 +30,9 @@ func NewQueryViewAtCoordBuilderFromView(view *viewpb.QueryViewOfShard) *QueryVie
 		for _, p := range node.GetPartitions() {
 			partitions[p.GetPartitionId()] = slices.Clone(p.GetSegmentIds())
 			for i, id := range p.GetSegmentIds() {
+				if len(p.SegmentRowCounts) == len(p.SegmentIds) {
+					b.segmentRows[id] = p.SegmentRowCounts[i]
+				}
 				if i < len(p.GetSegmentManifestVersions()) {
 					b.segmentManifestVersions[id] = p.GetSegmentManifestVersions()[i]
 				}
@@ -45,8 +49,9 @@ func (b *QueryViewAtCoordBuilder) Assignments() map[int64]map[int64][]int64 {
 	return b.assignments
 }
 
-// QueryViewAtCoordBuilder builds a complete QueryViewOfShard from a DataViewOfCollection.
+// QueryViewAtCoordBuilder materializes a shard placement at its selected DataVersion.
 type QueryViewAtCoordBuilder struct {
+	snapshot                    func() ShardBindings
 	control                     *viewpb.QueryViewControl
 	collectionID                int64
 	replicaID                   int64
@@ -58,8 +63,44 @@ type QueryViewAtCoordBuilder struct {
 	schemaVersion               int32
 	assignments                 map[int64]map[int64][]int64
 	segmentManifestVersions     map[int64]int64
+	segmentRows                 map[int64]int64
 	streamingNode               *viewpb.QueryViewOfStreamingNode
 	partitionStatsVersions      map[int64]int64
+}
+
+// ShardBindings contains the immutable physical metadata consumed by a placement.
+type ShardBindings struct {
+	TransformStartAfterTimetick uint64
+	SegmentManifests            map[int64]int64
+	PartitionStats              map[int64]int64
+}
+
+// NewPlacementBuilder records a balance decision. snapshot is the immutable
+// planning snapshot for placement previews and recovery of a historical base.
+func NewPlacementBuilder(collectionID int64, shard ShardID, dv DataVersion, schema int32, snapshot func() ShardBindings) *QueryViewAtCoordBuilder {
+	return &QueryViewAtCoordBuilder{
+		collectionID:  collectionID,
+		replicaID:     shard.ReplicaID,
+		vchannel:      shard.VChannel,
+		dataVersion:   dv,
+		queryVersion:  1,
+		schemaVersion: schema,
+		snapshot:      snapshot,
+	}
+}
+
+func shardBindings(shardView *viewpb.DataViewOfShard) ShardBindings {
+	manifests := make(map[int64]int64)
+	stats := make(map[int64]int64)
+	for _, partition := range shardView.GetPartitions() {
+		stats[partition.GetPartitionId()] = partition.GetPartitionStatsVersion()
+		for idx, segmentID := range partition.GetSegmentIds() {
+			if idx < len(partition.GetSegmentManifestVersions()) {
+				manifests[segmentID] = partition.GetSegmentManifestVersions()[idx]
+			}
+		}
+	}
+	return ShardBindings{TransformStartAfterTimetick: min(shardView.GetGrowingTransformStartAfterTimetick(), shardView.GetCompactedTransformStartAfterTimetick()), SegmentManifests: manifests, PartitionStats: stats}
 }
 
 func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfCollection, vchannel string) *QueryViewAtCoordBuilder {
@@ -73,28 +114,7 @@ func NewQueryViewAtCoordBuilder(replicaID int64, dataView *viewpb.DataViewOfColl
 	if shardView == nil {
 		panic("vchannel " + vchannel + " not found in DataViewOfCollection")
 	}
-	manifests := make(map[int64]int64)
-	stats := make(map[int64]int64)
-	for _, partition := range shardView.GetPartitions() {
-		stats[partition.GetPartitionId()] = partition.GetPartitionStatsVersion()
-		for idx, segmentID := range partition.GetSegmentIds() {
-			if idx < len(partition.GetSegmentManifestVersions()) {
-				manifests[segmentID] = partition.GetSegmentManifestVersions()[idx]
-			}
-		}
-	}
-	return &QueryViewAtCoordBuilder{
-		collectionID:                dataView.CollectionId,
-		schemaVersion:               dataView.GetSchemaVersion(),
-		replicaID:                   replicaID,
-		vchannel:                    vchannel,
-		dataVersion:                 FromProtoDataVersion(dataView.DataVersion),
-		transformStartAfterTimetick: min(shardView.GetGrowingTransformStartAfterTimetick(), shardView.GetCompactedTransformStartAfterTimetick()),
-		queryVersion:                1,
-		assignments:                 make(map[int64]map[int64][]int64),
-		segmentManifestVersions:     manifests,
-		partitionStatsVersions:      stats,
-	}
+	return NewPlacementBuilder(dataView.CollectionId, ShardID{ReplicaID: replicaID, VChannel: vchannel}, FromProtoDataVersion(dataView.DataVersion), dataView.SchemaVersion, func() ShardBindings { return shardBindings(shardView) }).SetAssignments(make(map[int64]map[int64][]int64))
 }
 
 // QueryViewBuilderMetadata is the native metadata needed to materialize a view.
@@ -162,7 +182,7 @@ func (b *QueryViewAtCoordBuilder) SetAssignments(assignments map[int64]map[int64
 	return b
 }
 
-func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
+func (b *QueryViewAtCoordBuilder) BuildMeta() *viewpb.QueryViewMeta {
 	meta := &viewpb.QueryViewMeta{
 		CollectionId: b.collectionID,
 		ReplicaId:    b.replicaID,
@@ -179,6 +199,43 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 	if b.control != nil {
 		meta.Control = proto.Clone(b.control).(*viewpb.QueryViewControl)
 	}
+
+	return meta
+}
+
+// Build materializes a detached placement preview, preserving its planning source.
+func (b QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
+	if b.snapshot != nil {
+		b.bind(b.snapshot())
+	}
+	return b.build()
+}
+
+func (b *QueryViewAtCoordBuilder) bind(data ShardBindings) {
+	b.transformStartAfterTimetick = data.TransformStartAfterTimetick
+	b.segmentManifestVersions = data.SegmentManifests
+	b.partitionStatsVersions = data.PartitionStats
+}
+
+// BuildPreparing materializes a new version after its DataView has been pinned.
+// Historical/manual replacements retain the selected source view's metadata.
+func (b QueryViewAtCoordBuilder) BuildPreparing(ref DataViewRef, retained bool) *viewpb.QueryViewOfShard {
+	if b.snapshot != nil && !retained && ref != nil {
+		if shard, schema := ref.Shard(b.vchannel); shard != nil {
+			b.bind(shardBindings(shard))
+			b.schemaVersion = schema
+			b.snapshot = nil
+		}
+	}
+	view := b.Build()
+	if ref != nil {
+		FillSegmentRowCounts(view, ref)
+	}
+	return view
+}
+
+func (b *QueryViewAtCoordBuilder) build() *viewpb.QueryViewOfShard {
+	meta := b.BuildMeta()
 
 	nodeIDs := make([]int64, 0, len(b.assignments))
 	for nodeID := range b.assignments {
@@ -204,6 +261,16 @@ func (b *QueryViewAtCoordBuilder) Build() *viewpb.QueryViewOfShard {
 			if len(b.segmentManifestVersions) != 0 {
 				for _, segmentID := range partition.SegmentIds {
 					partition.SegmentManifestVersions = append(partition.SegmentManifestVersions, b.segmentManifestVersions[segmentID])
+				}
+			}
+			if len(b.segmentRows) > 0 {
+				for _, id := range partition.SegmentIds {
+					rows, ok := b.segmentRows[id]
+					if !ok {
+						partition.SegmentRowCounts = nil
+						break
+					}
+					partition.SegmentRowCounts = append(partition.SegmentRowCounts, rows)
 				}
 			}
 			partitions = append(partitions, partition)

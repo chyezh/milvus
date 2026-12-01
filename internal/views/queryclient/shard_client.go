@@ -164,6 +164,7 @@ func newShardViewQueryClient(
 
 // ShardSearchRequest contains the parameters for a shard-level search execution.
 type ShardSearchRequest struct {
+	partialRatio    *float64
 	TotalChannelNum int32
 	VChannel        string
 	Req             *internalpb.SearchRequest
@@ -188,6 +189,21 @@ type ShardQueryRequest struct {
 	registerCancel func(context.CancelFunc) // Registers worker cancellation during initial setup only.
 }
 
+func (s *shardViewQueryClient) searchOnNode(stage *twoStageSearch) searchOnNode {
+	return func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) (*viewpb.SearchOnViewResponse, error) {
+		selection := qviews.WorkNodeSelection(plan, node)
+		return s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
+			ExecutionOptions: stage.options,
+			LegacyReq:        legacySearchRequestForNode(plan, node),
+			SegmentSelection: selection.GetSegmentSelection(),
+			SubSelections:    selection.GetSubSelections(),
+			ShardId:          shardID.IntoProto(),
+			Version:          plan.Version,
+			Mvcc:             plan.GetMvcc(),
+		})
+	}
+}
+
 // Search executes Phase 1 + Phase 2 for a single shard's search.
 // Replica resolution is handled internally. Results are fed into the provided reducer.
 // Returns the ShardPlan for potential requery.
@@ -196,6 +212,7 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		return s.searchWithReplicaSelection(ctx, req, cfg)
 	}
 	var stage twoStageSearch
+	searchNode := s.searchOnNode(&stage)
 	return s.executeShard(ctx, req.VChannel, &shardExecParams{
 		collectionID:     req.Req.CollectionID,
 		consistencyLevel: req.Req.ConsistencyLevel,
@@ -203,9 +220,10 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 		barrierMVCC:      req.BarrierMVCC,
 		buildPlanReq: func(targetShardID qviews.ShardID) *viewpb.GetQueryPlanRequest {
 			return &viewpb.GetQueryPlanRequest{
-				CollectionId: req.Req.CollectionID,
-				ShardId:      targetShardID.IntoProto(),
-				PartitionIds: req.Req.PartitionIDs,
+				RequestSearchCoverage: req.partialRatio != nil,
+				CollectionId:          req.Req.CollectionID,
+				ShardId:               targetShardID.IntoProto(),
+				PartitionIds:          req.Req.PartitionIDs,
 				Request: &viewpb.GetQueryPlanRequest_LegacySearchRequest{
 					LegacySearchRequest: req.Req,
 				},
@@ -216,20 +234,16 @@ func (s *shardViewQueryClient) Search(ctx context.Context, req *ShardSearchReque
 			return s.prepareTwoStageSearch(ctx, response, shardID, req.TotalChannelNum, &stage)
 		},
 		dispatchNode: func(ctx context.Context, node qviews.WorkNode, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
-			resp, err := s.queryServiceClient.SearchOnView(ctx, node, &viewpb.SearchOnViewRequest{
-				ExecutionOptions: stage.options,
-				LegacyReq:        legacySearchRequestForNode(plan, node),
-				SegmentSelection: qviews.WorkNodeSelection(plan, node).GetSegmentSelection(),
-				SubSelections:    qviews.WorkNodeSelection(plan, node).GetSubSelections(),
-				ShardId:          shardID.IntoProto(),
-				Version:          plan.Version,
-				Mvcc:             plan.GetMvcc(),
-			})
+			resp, err := searchNode(ctx, node, plan, shardID)
 			if err != nil {
 				return err
 			}
 			stage.mergeFeatures(node, resp)
 			return req.Reducer.Add(shardID, resp)
+		},
+		partialSearch: func(ctx context.Context, plan *viewpb.QueryPlan, shardID qviews.ShardID) error {
+			stage = twoStageSearch{}
+			return executePartialSearch(ctx, plan, shardID, *req.partialRatio, searchNode, req.Reducer.Add)
 		},
 		resetShard: req.Reducer.ResetShard,
 	})
@@ -607,6 +621,7 @@ func (s *shardViewQueryClient) QueryStream(
 // shardExecParams parameterizes the per-shard Phase 1 + Phase 2 execution.
 // Search and Query use executeShard with these callbacks.
 type shardExecParams struct {
+	partialSearch    func(context.Context, *viewpb.QueryPlan, qviews.ShardID) error
 	collectionID     int64                     // Collection used for load-state checks.
 	consistencyLevel commonpb.ConsistencyLevel // Consistency requested when MVCC is not supplied.
 	mvcc             *viewpb.QueryPlanMVCC     // Optional executor snapshot retained by the caller.
@@ -799,6 +814,7 @@ func (s *shardViewQueryClient) executeShard(
 		}
 		// A newer advertised version does not certify removal of a dead QN.
 		// Recheck the actual exact-schema plan before accepting inline results.
+		partial := planReq.GetRequestSearchCoverage() && params.partialSearch != nil && plan.GetTotalSealedRows() > 0
 		blocked := false
 		for _, worker := range plan.GetWorkNodes() {
 			if qn := worker.GetQueryNode(); qn != nil {
@@ -808,7 +824,7 @@ func (s *shardViewQueryClient) executeShard(
 				}
 			}
 		}
-		if blocked {
+		if blocked && !partial {
 			retry.tried[candidate] = true
 			continue
 		}
@@ -821,11 +837,15 @@ func (s *shardViewQueryClient) executeShard(
 		workNodes := workNodesFromPlan(plan)
 
 		// Phase 2: Fan out to all work nodes concurrently.
+		originalWorkerCount := len(workNodes)
 		fanoutTimer := clientFanout.Begin()
-		if params.beforeDispatch != nil {
+		if partial {
+			err = params.partialSearch(ctx, plan, shardID)
+			workNodes = workNodesFromPlan(plan)
+		} else if params.beforeDispatch != nil {
 			err = params.beforeDispatch(ctx, response, shardID)
 		}
-		if err == nil {
+		if !partial && err == nil {
 			dispatch := params.dispatchNode
 			var firstErr error  // Original worker failure, before sibling cancellation.
 			var first sync.Once // One worker records the failure and cancels its siblings.
@@ -873,6 +893,7 @@ func (s *shardViewQueryClient) executeShard(
 			Version:          plan.Version,
 			Mvcc:             plan.GetMvcc(),
 			WorkNodes:        workNodes,
+			Partial:          len(workNodes) != originalWorkerCount,
 			Selections:       plan.GetWorkNodes(),
 			ExecutionSummary: response.GetExecutionSummary(),
 		}, nil
@@ -891,9 +912,10 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	if err := qviews.RestoreQueryPlanPayloads(response, planReq); err != nil {
 		return nil, false, err
 	}
+	partial := planReq.GetRequestSearchCoverage() && params.partialSearch != nil && plan.GetTotalSealedRows() > 0
 	for _, worker := range plan.GetWorkNodes() {
 		if qn := worker.GetQueryNode(); qn != nil {
-			if _, dead := deadNodes[qn.GetNodeId()]; dead {
+			if _, dead := deadNodes[qn.GetNodeId()]; dead && !partial {
 				return nil, true, nil
 			}
 		}
@@ -908,6 +930,15 @@ func (s *shardViewQueryClient) executeReplica(ctx context.Context, targetShardID
 	retained := &ShardPlan{
 		ShardID: shardID, Version: plan.Version, Mvcc: plan.GetMvcc(),
 		WorkNodes: workNodes, Selections: plan.GetWorkNodes(), ExecutionSummary: response.GetExecutionSummary(),
+	}
+	if partial {
+		err = params.partialSearch(ctx, plan, shardID)
+		if err == nil {
+			retained.WorkNodes = workNodesFromPlan(plan)
+			retained.Selections = plan.GetWorkNodes()
+			retained.Partial = len(retained.WorkNodes) < len(workNodes)
+		}
+		return retained, false, err
 	}
 	if params.beforeDispatch != nil {
 		err = params.beforeDispatch(ctx, response, shardID)

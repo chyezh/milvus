@@ -101,7 +101,7 @@ func (s *ViewClientStatus) TryIntoViewError() *ViewError {
 	}
 	for _, detail := range s.Details() {
 		if detail, ok := detail.(*viewpb.ViewError); ok {
-			return New(detail.Code, detail.Cause)
+			return (*ViewError)(detail)
 		}
 	}
 	return nil

@@ -479,7 +479,7 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 	timer := prepareDuration.Begin()
 	defer timer.EndError(&retErr)
 	newDV := builder.DataVersion()
-	view := builder.Build()
+	view := &viewpb.QueryViewOfShard{Meta: builder.BuildMeta()}
 	m.mu.Lock()
 	err := m.validateManualPreparationLocked(view, source, preparation)
 	m.mu.Unlock()
@@ -506,6 +506,9 @@ func (m *ShardViewManager) addPreparing(ctx context.Context, builder *qviews.Que
 			ref.Deref()
 			ref = nil
 		}
+	}
+	if err == nil {
+		view = builder.BuildPreparing(ref, source != nil || preparation != nil)
 	}
 	lockTimer := prepareLock.Begin()
 	m.mu.Lock()

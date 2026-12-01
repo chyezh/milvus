@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 )
 
@@ -1442,6 +1443,17 @@ func TestDataViewRefExposesViewAndRowStats(t *testing.T) {
 	require.Equal(t, int64(7), stat.RowNum)
 	require.NotNil(t, ref.DataView())
 	require.NotNil(t, ref.Version())
+
+	shard, schema := ref.Shard("ch-1")
+	require.Equal(t, "ch-1", shard.GetVchannel())
+	missing, _ := ref.Shard("unknown")
+	require.Nil(t, missing)
+	builder := qviews.NewPlacementBuilder(1, qviews.ShardID{VChannel: "ch-1", ReplicaID: 2}, qviews.FromProtoDataVersion(ref.Version()), schema+1, func() qviews.ShardBindings {
+		panic("pinned DataView should supply the placement metadata")
+	})
+	view := builder.SetAssignments(map[int64]map[int64][]int64{3: {100: {10}}}).BuildPreparing(ref, false)
+	require.Equal(t, schema, view.Meta.SchemaVersion)
+	require.Equal(t, []int64{7}, view.QueryNode[0].Partitions[0].SegmentRowCounts)
 
 	// Unknown segment has no published footprint.
 	_, ok = ref.Stats(999)

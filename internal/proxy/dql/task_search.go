@@ -2307,6 +2307,12 @@ func (t *SearchTask) PostExecute(ctx context.Context) error {
 		}
 	}
 
+	for _, plan := range t.queryViewPlans {
+		if plan.Partial {
+			metrics.ProxyPartialSearchCount.Inc()
+			break
+		}
+	}
 	log.Debug(ctx, "Search post execute done",
 		mlog.Int64("collection", t.GetCollectionID()),
 		mlog.Int64s("partitionIDs", t.GetPartitionIDs()))
