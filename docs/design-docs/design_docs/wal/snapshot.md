@@ -77,8 +77,11 @@ can therefore expose a deleted row.
 
 AckAll reads each pinned shard at its own exact version. A frozen parent or L0
 can already be Dropped. A missing segment is an integrity failure. If a V3
-manifest advanced, resolve indexes and BuildIDs from the old manifest revision.
-For an unchanged revision use the catalog index summaries. Merge the frozen
+manifest advanced, use the pinned revision's indexes and BuildIDs. Keep finished
+catalog indexes as explicit files only for unchanged columns and IDs missing
+from that revision. Discard newer delete statistics so restore can recover
+delete counts and bytes from the copied files. For an unchanged revision use
+the catalog index summaries. Merge the frozen
 unversioned descriptions and L0 deltalogs, then populate the collection metadata
 in global callback order. Publish the snapshot and its durable references before
 removing private descriptors. Historical BARRIER captures containing a metadata
