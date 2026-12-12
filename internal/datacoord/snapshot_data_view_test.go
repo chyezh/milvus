@@ -168,6 +168,9 @@ func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	h, c := anchorFixture(t)
 	m := h.s.meta
 	src := admissionSegment(1)
+	src.StorageVersion = storage.StorageV2
+	src.ManifestPath = "files/insert_log/1/1/1/_metadata/manifest.json"
+	src.Binlogs[0].Binlogs[0].LogPath = "files/insert_log/1/1/1/1/1"
 	m.Segments.SetSegment(1, src)
 	v, release, err := h.s.PinLatest(t.Context(), 1)
 	require.NoError(t, err)
@@ -180,7 +183,15 @@ func TestSnapshotAnchorUnversionedDeletesFrozen(t *testing.T) {
 	require.NotEmpty(t, m.GetSegment(t.Context(), 1).GetDeltalogs())
 	require.NoError(t, h.ReadDataViewShard(t.Context(), c, v, data))
 	require.Empty(t, data.Segments[0].GetDeltalogs())
+	require.Equal(t, src.ManifestPath, data.Segments[0].ManifestPath)
+	require.Equal(t, src.ManifestPath, data.StorageManifests[0].Manifest)
+	require.Equal(t, src.Binlogs[0].Binlogs[0].LogPath, data.Segments[0].Binlogs[0].Binlogs[0].LogPath)
 	require.ErrorIs(t, h.ReadDataViewShard(t.Context(), c, v, &snapshotstorage.SnapshotData{}), merr.ErrDataIntegrity)
+	bad := src.Clone()
+	bad.StorageVersion = storage.StorageV3
+	m.Segments.SetSegment(1, bad)
+	_, _, err = h.s.PinLatest(t.Context(), 1)
+	require.Error(t, err)
 }
 
 func TestSnapshotAnchorEmptyAndImportOnlyShards(t *testing.T) {
@@ -233,7 +244,8 @@ func TestSnapshotRecoveredAnchorSurvivesFirstGC(t *testing.T) {
 	c.LocalCut.MsgID = adaptor.MustGetMQWrapperIDFromMessage(id).Serialize()
 	c.LocalCut.WALName = commonpb.WALName(id.WALName())
 	parent := admissionSegment(1)
-	parent.ManifestPath = packed.MarshalManifestPath("base", 1)
+	parent.ManifestPath = packed.MarshalManifestPath(filepath.Join(m.ChunkManager.RootPath(), "insert_log/1/1/1"), 1)
+	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
 	version, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
@@ -334,6 +346,7 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	ctx, m := t.Context(), h.s.meta
 	parent := admissionSegment(1)
 	parent.ManifestPath = packed.MarshalManifestPath("parent", 1)
+	parent.StorageVersion = storage.StorageV3
 	m.Segments.SetSegment(1, parent)
 	_, release, err := h.s.PinLatest(ctx, 1)
 	require.NoError(t, err)
@@ -342,6 +355,7 @@ func TestSnapshotAnchorAcceptsMixFallbackParent(t *testing.T) {
 	admissionRetire(m, 1)
 	child := admissionSegment(3, 1)
 	child.ManifestPath = packed.MarshalManifestPath("child", 2)
+	child.StorageVersion = storage.StorageV3
 	child.TransformStartAfterTimetick = 80
 	consumed := anchorL0(2, 60, 80)
 	consumed.State = commonpb.SegmentState_Dropped
