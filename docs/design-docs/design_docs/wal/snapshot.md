@@ -84,7 +84,9 @@ delete counts and bytes from the copied files. For an unchanged revision use
 the catalog index summaries. Merge the frozen
 unversioned descriptions and L0 deltalogs, then populate the collection metadata
 in global callback order. Publish the snapshot and its durable references before
-removing private descriptors. Historical BARRIER captures containing a metadata
+removing private descriptors from every attempt for that snapshot ID. Repeat
+cleanup on committed replay even when a lost ACK preceded a pure V3 capture.
+Historical BARRIER captures containing a metadata
 path and no DataVersion retain their original whole-shard descriptor semantics.
 
 WAL replay rebuilds unacknowledged Flush barriers. Task ACK metadata and resource reservations are recovered
