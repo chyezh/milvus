@@ -159,6 +159,7 @@ func newLegacyClient(
 		shardClient.breaker = cfg.CircuitBreaker
 	}
 	shardClient.queryHook = cfg.QueryHook
+	shardClient.hedging.config = cfg.HedgingConfig
 	shardClient.loadChecks = newCollectionLoadChecks(cfg.LoadInfoClient)
 	return &legacyClient{
 		shardClient:   shardClient,
