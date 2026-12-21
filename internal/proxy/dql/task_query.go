@@ -1130,7 +1130,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			if enableReduceStream && ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if enableReduceStream && viewerror.AsViewError(err).IsRetryable() {
+			if enableReduceStream && !queryclient.IsAllCandidatesExcluded(err) && viewerror.AsViewError(err).IsRetryable() {
 				lastErr = err
 				continue
 			}
@@ -1148,7 +1148,7 @@ func (t *QueryTask) executeByQueryView(ctx context.Context) error {
 			}
 		} else {
 			streamResults, recvErr := t.receiveQueryResults(result.Stream)
-			retryable := recvErr != nil && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
+			retryable := recvErr != nil && !queryclient.IsAllCandidatesExcluded(recvErr) && (viewerror.AsViewError(recvErr).IsRetryable() || status.Code(recvErr) == codes.Unavailable)
 			closeErr := result.Stream.Close()
 			if recvErr != nil {
 				if closeErr != nil {
