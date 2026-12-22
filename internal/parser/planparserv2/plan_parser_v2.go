@@ -303,6 +303,9 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 
 	packed := paramtable.Get().ProxyCfg.EnablePackedTermExpr.GetAsBool()
 	if packed && fillPackedTermTemplate(expr, exprTemplateValues) {
+		if err := validateElementFilterPlacement(expr); err != nil {
+			return nil, err
+		}
 		return expr, nil
 	}
 	valueMap, err := UnmarshalExpressionValues(exprTemplateValues)
