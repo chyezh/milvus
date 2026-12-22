@@ -34,6 +34,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/mlog"
 	"github.com/milvus-io/milvus/pkg/v3/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 )
@@ -400,6 +401,26 @@ func (t *SearchTask) materializeAndAssignResult(
 }
 
 func (t *SearchTask) executeFastReduce(req *segcore.SearchRequest, results []*segments.SearchResult, metricType string, tr *timerecord.TimeRecorder, relatedDataSize int64) error {
+	if !paramtable.Get().QueryNodeCfg.EnableResultZeroCopy.GetAsBool() {
+		blobs, err := segcore.ReduceAndSerializeSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
+		if err != nil {
+			return err
+		}
+		for i, nq := range t.originNqs {
+			if err := t.ctx.Err(); err != nil {
+				return err
+			}
+			t.assignReducedSearchResult(i, &internalpb.SearchResults{
+				Status:     merr.Success(),
+				NumQueries: nq,
+				TopK:       t.originTopks[i],
+				MetricType: metricType,
+				SlicedBlob: blobs[i],
+			}, tr, relatedDataSize)
+		}
+		return nil
+	}
+
 	reduced, err := segcore.ReduceSearchResultsFast(t.ctx, req.Plan(), req.PlaceholderGroup(), results, t.originNqs, t.originTopks)
 	if err != nil {
 		return err
@@ -462,6 +483,11 @@ func (t *SearchTask) encodeAndAssignReducedResult(
 	if err != nil {
 		return err
 	}
+	t.assignReducedSearchResult(i, searchResults, tr, relatedDataSize)
+	return nil
+}
+
+func (t *SearchTask) assignReducedSearchResult(i int, searchResults *internalpb.SearchResults, tr *timerecord.TimeRecorder, relatedDataSize int64) {
 	searchResults.Base = &commonpb.MsgBase{
 		SourceID: t.GetNodeID(),
 	}
@@ -472,9 +498,7 @@ func (t *SearchTask) encodeAndAssignReducedResult(
 		TotalRelatedDataSize: relatedDataSize,
 	}
 
-	task := t.subTaskAt(i)
-	task.result = searchResults
-	return nil
+	t.subTaskAt(i).result = searchResults
 }
 
 // lateMaterializeOutputFields reads output fields from C++ segments in a single

@@ -43,6 +43,7 @@ import (
 	chainexpr "github.com/milvus-io/milvus/internal/util/function/chain/expr"
 	chaintypes "github.com/milvus-io/milvus/internal/util/function/chain/types"
 	"github.com/milvus-io/milvus/internal/util/initcore"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/internal/util/searchutil/optimizers"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/common"
@@ -54,6 +55,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/proto/segcorepb"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
 	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 	"github.com/milvus-io/milvus/pkg/v3/util/testutils"
 	"github.com/milvus-io/milvus/pkg/v3/util/timerecord"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
@@ -2420,7 +2422,114 @@ func TestExecuteNullableVectorOutput(t *testing.T) {
 	t.Logf("nullable vector OK: %d total rows, %d valid, dim=%d", len(ids), validCount, dim)
 }
 
+func setFastReduceZeroCopy(t *testing.T, enabled bool) {
+	t.Helper()
+	paramtable.Init()
+	item := &paramtable.Get().QueryNodeCfg.EnableResultZeroCopy
+	previous := item.SwapTempValue(strconv.FormatBool(enabled))
+	t.Cleanup(func() { item.SwapTempValue(previous) })
+}
+
+func TestFastReduceSerializedMatchesZeroCopyAndDelegator(t *testing.T) {
+	ts := setupTestSegments(t, 2, 2, setupOpts{
+		NQ: 2, TopK: 3, StringPK: true, OutputFieldIDs: []int64{103, 109},
+		MutateInsertData: func(seg int, data *storage.InsertData) {
+			for i, pk := range []string{"a", "duplicate-key-longer-than-inline-storage"} {
+				data.Data[109].(*storage.StringFieldData).Data[i] = pk
+				data.Data[103].(*storage.Int32FieldData).Data[i] = int32(10*seg + i)
+			}
+			vec := data.Data[107].(*storage.FloatVectorFieldData).Data
+			for i := range vec {
+				vec[i] = 1
+			}
+		},
+	})
+	defer ts.cleanup()
+	req := ts.searchReq
+	metric := req.Plan().GetMetricType()
+	run := func(results []*segcore.SearchResult) []*internalpb.SearchResults {
+		task := &SearchTask{ctx: t.Context(), serverID: 42, originNqs: []int64{1, 1}, originTopks: []int64{0, 3}, others: []*SearchTask{{}}}
+		require.NoError(t, task.executeFastReduce(req, results, metric, timerecord.NewTimeRecorder("fast-reduce"), 123))
+		return []*internalpb.SearchResults{task.result, task.subTaskAt(1).result}
+	}
+	setFastReduceZeroCopy(t, true)
+	want := run(ts.searchResults)
+	var fresh []*segcore.SearchResult
+	for _, segment := range ts.segs {
+		res, err := segment.Search(t.Context(), req)
+		require.NoError(t, err)
+		defer res.Release()
+		fresh = append(fresh, res)
+	}
+	setFastReduceZeroCopy(t, false)
+	got := run(fresh)
+	for i, result := range got {
+		require.NotNil(t, want[i].ResultData)
+		require.Empty(t, want[i].SlicedBlob)
+		require.Nil(t, result.ResultData)
+		require.NotEmpty(t, result.SlicedBlob)
+		require.Equal(t, len(result.SlicedBlob), cap(result.SlicedBlob))
+		require.NoError(t, merr.Error(result.Status))
+		require.Equal(t, int64(42), result.Base.SourceID)
+		require.EqualValues(t, 1, result.SlicedOffset)
+		require.EqualValues(t, 1, result.SlicedNumCount)
+		require.Equal(t, int64(123), result.CostAggregation.TotalRelatedDataSize)
+		require.Equal(t, want[i].NumQueries, result.NumQueries)
+		require.Equal(t, want[i].TopK, result.TopK)
+		require.Equal(t, metric, result.MetricType)
+		var decoded schemapb.SearchResultData
+		require.NoError(t, resource.UnmarshalSearchResultData(result.SlicedBlob, &decoded))
+		require.True(t, proto.Equal(want[i].ResultData, &decoded), "slice %d: %v vs %v", i, want[i].ResultData, &decoded)
+		require.Len(t, decoded.FieldsData, 2)
+		require.NotNil(t, decoded.Ids.GetStrId())
+		if i == 0 {
+			require.Equal(t, []int64{0}, decoded.Topks)
+			require.NotNil(t, decoded.FieldsData[0].GetScalars().GetIntData())
+			require.NotNil(t, decoded.FieldsData[1].GetScalars().GetStringData())
+		} else {
+			require.Equal(t, []string{"a", "duplicate-key-longer-than-inline-storage"}, decoded.Ids.GetStrId().Data)
+			require.Equal(t, []int32{0, 1}, decoded.FieldsData[0].GetScalars().GetIntData().Data)
+		}
+	}
+	// Pass two results so the delegator cannot shortcut a single result.
+	merge := func(inputs []*internalpb.SearchResults) *schemapb.SearchResultData {
+		info := reduce.NewReduceSearchResultInfo(1, 3).WithMetricType(metric).WithPkType(schemapb.DataType_VarChar)
+		result, err := segments.ReduceSearchResults(t.Context(), inputs, info)
+		require.NoError(t, err)
+		var decoded schemapb.SearchResultData
+		require.NoError(t, resource.UnmarshalSearchResultData(result.SlicedBlob, &decoded))
+		return &decoded
+	}
+	merged := merge(got)
+	require.Equal(t, []int64{2}, merged.Topks)
+	require.True(t, proto.Equal(merge(want), merged))
+}
+
+func TestExecuteFastReduceSerializedErrorAndCancellation(t *testing.T) {
+	setFastReduceZeroCopy(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	task := &SearchTask{ctx: ctx, originNqs: []int64{1, 1}, originTopks: []int64{1, 1}}
+	tr := timerecord.NewTimeRecorder("cancel")
+	req := &segcore.SearchRequest{}
+	serialize := mockey.Mock(segcore.ReduceAndSerializeSearchResultsFast).Return(nil, merr.ErrFunctionFailed).Build()
+	defer serialize.UnPatch()
+	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), merr.ErrFunctionFailed)
+	require.Nil(t, task.result)
+
+	serialize.Return([][]byte{{1}, {2}}, nil)
+	assign := mockey.Mock((*SearchTask).assignReducedSearchResult).To(func(_ *SearchTask, i int, result *internalpb.SearchResults, _ *timerecord.TimeRecorder, _ int64) {
+		require.Zero(t, i)
+		require.Equal(t, []byte{1}, result.SlicedBlob)
+		cancel()
+	}).Build()
+	defer assign.UnPatch()
+	require.ErrorIs(t, task.executeFastReduce(req, nil, "IP", tr, 0), context.Canceled)
+	require.Equal(t, 1, assign.Times())
+}
+
 func TestFastReduceMatchesArrow(t *testing.T) {
+	setFastReduceZeroCopy(t, false)
 	for _, strings := range []bool{false, true} {
 		for _, fields := range [][]int64{nil, {103, 109}} {
 			t.Run(fmt.Sprintf("str_%t_fields_%d", strings, len(fields)), func(t *testing.T) {
@@ -2481,6 +2590,7 @@ func TestFastReduceMatchesArrow(t *testing.T) {
 }
 
 func TestExecuteFastReduceEmptySliceAndFailures(t *testing.T) {
+	setFastReduceZeroCopy(t, true)
 	task := &SearchTask{ctx: t.Context(), originNqs: []int64{1, 1}, originTopks: []int64{2, 1}, others: []*SearchTask{{}}}
 	req := &segcore.SearchRequest{}
 	reduced := &segcore.FastReduceResult{IsStringPK: true, ElementLevel: true, HasTargetEntries: true, Topks: []int64{0, 1}, Scores: []float32{1}, StrIDs: []string{"p"}, ElementIndices: []int64{2}, SegIndices: []int32{1}, SegOffsets: []int64{3}, AllSearchCount: 3}
@@ -2515,6 +2625,7 @@ func TestExecuteFastReduceEmptySliceAndFailures(t *testing.T) {
 }
 
 func TestExecuteFastReduceCanceledBetweenSlices(t *testing.T) {
+	setFastReduceZeroCopy(t, true)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	task := &SearchTask{ctx: ctx, originNqs: []int64{1, 1}, originTopks: []int64{1, 1}}
@@ -2578,6 +2689,7 @@ func TestFastReduceEqualPKSourceFields(t *testing.T) {
 }
 
 func TestFastReduceGrowingVectorArrayMatchesArrow(t *testing.T) {
+	setFastReduceZeroCopy(t, false)
 	ctx := t.Context()
 	paramtable.Init()
 	require.NoError(t, initcore.InitLocalChunkManager(t.TempDir()))

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
@@ -1237,6 +1238,68 @@ ExportSearchResultAsArrowRecordBatchWithInputPlan(CSearchResult c_search_result,
     CGO_CATCH_AND_RETURN_CSTATUS
 }
 
+static void
+AppendOrderedOutputFields(
+    CSearchResult* search_results,
+    int64_t num_search_results,
+    milvus::query::Plan* plan,
+    const int32_t* result_seg_indices,
+    const int64_t* result_seg_offsets,
+    int64_t total_rows,
+    const folly::CancellationToken& cancel_token,
+    milvus::proto::schema::SearchResultData& result_data) {
+    // Preserve typed fields so the delegator can merge empty and non-empty
+    // results with the same output schema.
+    if (total_rows == 0) {
+        auto& schema = plan->schema_;
+        for (auto& field_id : plan->target_entries_) {
+            auto& field_meta = schema->operator[](field_id);
+            auto field_data =
+                field_meta.is_vector()
+                    ? milvus::segcore::CreateEmptyVectorDataArray(0, field_meta)
+                    : milvus::segcore::CreateEmptyScalarDataArray(0,
+                                                                  field_meta);
+            field_data->set_field_name(field_meta.get_name().get());
+            SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
+            result_data.mutable_fields_data()->AddAllocated(
+                field_data.release());
+        }
+        return;
+    }
+
+    const auto& field_ids = plan->target_entries_;
+    auto ordered_fields = MaterializeOrderedFields(
+        search_results,
+        num_search_results,
+        plan,
+        field_ids,
+        result_seg_indices,
+        result_seg_offsets,
+        total_rows,
+        cancel_token,
+        [plan](milvus::segcore::SegmentInternalInterface* segment,
+               OrderedSegmentFields& materialized,
+               milvus::OpContext* op_ctx) {
+            SearchResult output;
+            output.segment_ = segment;
+            output.seg_offsets_ = materialized.segment_offsets;
+            output.distances_.resize(output.seg_offsets_.size());
+            output.read_snapshot_ = materialized.search_result->read_snapshot_;
+            segment->FillTargetEntry(plan, output, op_ctx);
+            materialized.fields = std::move(output.output_fields_data_);
+            materialized.scanned_remote_bytes =
+                output.search_storage_cost_.scanned_remote_bytes;
+            materialized.scanned_total_bytes =
+                output.search_storage_cost_.scanned_total_bytes;
+        });
+    for (auto field_id : field_ids) {
+        auto& field_meta = plan->schema_->operator[](field_id);
+        auto field_data = std::move(ordered_fields[field_id]);
+        SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
+        result_data.mutable_fields_data()->AddAllocated(field_data.release());
+    }
+}
+
 CStatus
 FillOutputFieldsOrderedImpl(CSearchResult* search_results,
                             int64_t num_search_results,
@@ -1257,79 +1320,23 @@ FillOutputFieldsOrderedImpl(CSearchResult* search_results,
             return milvus::SuccessCStatus();
         }
 
-        // When total_rows is 0 but target_entries_ is non-empty, produce a
-        // SearchResultData proto with properly typed but empty FieldData
-        // entries for each output field. The delegator-side reduce
-        // (ReduceSearchResultData) uses searchResultData[0].FieldsData
-        // length to initialize the output structure; if we return nullptr
-        // here, the output FieldsData has 0 entries, causing an
-        // index-out-of-range panic when merging with non-empty results.
-        if (total_rows == 0) {
-            auto& schema = plan->schema_;
-            auto result_data =
-                std::make_unique<milvus::proto::schema::SearchResultData>();
-            for (auto& field_id : plan->target_entries_) {
-                auto& field_meta = schema->operator[](field_id);
-                auto field_data =
-                    field_meta.is_vector()
-                        ? milvus::segcore::CreateEmptyVectorDataArray(
-                              0, field_meta)
-                        : milvus::segcore::CreateEmptyScalarDataArray(
-                              0, field_meta);
-                field_data->set_field_name(field_meta.get_name().get());
-                SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
-                result_data->mutable_fields_data()->AddAllocated(
-                    field_data.release());
-            }
-            return SerializeSearchResultDataToCProto(
-                *result_data,
-                out_result,
-                "failed to allocate for empty field data proto",
-                "failed to serialize empty field data proto");
-        }
-
-        std::vector<milvus::FieldId> field_ids(plan->target_entries_.begin(),
-                                               plan->target_entries_.end());
-        auto ordered_fields = MaterializeOrderedFields(
-            search_results,
-            num_search_results,
-            plan,
-            field_ids,
-            result_seg_indices,
-            result_seg_offsets,
-            total_rows,
-            cancel_token,
-            [plan](milvus::segcore::SegmentInternalInterface* segment,
-                   OrderedSegmentFields& materialized,
-                   milvus::OpContext* op_ctx) {
-                SearchResult output;
-                output.segment_ = segment;
-                output.seg_offsets_ = materialized.segment_offsets;
-                output.distances_.resize(output.seg_offsets_.size());
-                output.read_snapshot_ =
-                    materialized.search_result->read_snapshot_;
-                segment->FillTargetEntry(plan, output, op_ctx);
-                materialized.fields = std::move(output.output_fields_data_);
-                materialized.scanned_remote_bytes =
-                    output.search_storage_cost_.scanned_remote_bytes;
-                materialized.scanned_total_bytes =
-                    output.search_storage_cost_.scanned_total_bytes;
-            });
-        auto result_data =
-            std::make_unique<milvus::proto::schema::SearchResultData>();
-        for (auto field_id : field_ids) {
-            auto& field_meta = plan->schema_->operator[](field_id);
-            auto field_data = std::move(ordered_fields[field_id]);
-            SetFieldDataElementTypeIfNeeded(field_data.get(), field_meta);
-            result_data->mutable_fields_data()->AddAllocated(
-                field_data.release());
-        }
-
+        milvus::proto::schema::SearchResultData result_data;
+        AppendOrderedOutputFields(search_results,
+                                  num_search_results,
+                                  plan,
+                                  result_seg_indices,
+                                  result_seg_offsets,
+                                  total_rows,
+                                  cancel_token,
+                                  result_data);
         return SerializeSearchResultDataToCProto(
-            *result_data,
+            result_data,
             out_result,
-            "failed to allocate memory for proto serialization",
-            "failed to serialize SearchResultData proto");
+            total_rows == 0
+                ? "failed to allocate for empty field data proto"
+                : "failed to allocate memory for proto serialization",
+            total_rows == 0 ? "failed to serialize empty field data proto"
+                            : "failed to serialize SearchResultData proto");
     } catch (folly::FutureCancellation& e) {
         return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
     } catch (std::exception& e) {
@@ -1720,9 +1727,13 @@ PullFastCandidates(FastQuery& query,
     }
 }
 
+using FastPKColumns =
+    std::vector<std::shared_ptr<milvus::ChunkedColumnInterface>>;
+
 void
 FillFastCandidatePKs(std::vector<FastQuery>& queries,
                      const std::vector<SearchResult*>& original,
+                     const FastPKColumns& pk_columns,
                      milvus::query::Plan* plan,
                      milvus::OpContext& op_ctx) {
     std::vector<std::vector<FastHit*>> batches(original.size());
@@ -1739,14 +1750,36 @@ FillFastCandidatePKs(std::vector<FastQuery>& queries,
     auto fill = [&](int32_t index, const std::vector<FastHit*>& hits) {
         milvus::futures::throwIfCancelled(op_ctx.cancellation_token);
         auto* sr = original[index];
+        std::vector<int64_t> offsets;
+        offsets.reserve(hits.size());
+        for (auto* hit : hits) {
+            offsets.push_back(hit->offset);
+        }
+        if (!pk_columns.empty() && pk_columns[index]) {
+            milvus::OpContext local_ctx(op_ctx.cancellation_token,
+                                        op_ctx.sequence_id);
+            local_ctx.runtime_load_priority = op_ctx.runtime_load_priority;
+            milvus::futures::throwIfCancelled(local_ctx.cancellation_token);
+            pk_columns[index]->BulkRawStringAt(
+                &local_ctx,
+                [&hits](std::string_view value, size_t i, bool valid) {
+                    AssertInfo(valid, "primary key must not be null");
+                    // Chunk views expire when BulkRawStringAt releases its pins.
+                    hits[i]->pk.emplace<std::string>(value);
+                },
+                offsets.data(),
+                offsets.size());
+            sr->search_storage_cost_.scanned_remote_bytes +=
+                local_ctx.storage_usage.scanned_cold_bytes.load();
+            sr->search_storage_cost_.scanned_total_bytes +=
+                local_ctx.storage_usage.scanned_total_bytes.load();
+            return;
+        }
         SearchResult batch;
         batch.segment_ = sr->segment_;
         batch.read_snapshot_ = sr->read_snapshot_;
         batch.distances_.resize(hits.size());
-        batch.seg_offsets_.reserve(hits.size());
-        for (auto* hit : hits) {
-            batch.seg_offsets_.push_back(hit->offset);
-        }
+        batch.seg_offsets_ = std::move(offsets);
         auto* segment =
             static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
         segment->FillPrimaryKeys(plan, batch, &op_ctx);
@@ -1924,6 +1957,325 @@ FreeFastReduceResult(CFastReduceResult* out) {
     }
 }
 
+void
+FreeFastSerializedReduceResult(CFastSerializedReduceResult* out) {
+    if (out) {
+        free(out->data);
+        free(out->slice_offsets);
+        *out = {};
+    }
+}
+
+namespace {
+
+struct FastReduceInput {
+    CTraceContext trace;
+    milvus::query::Plan* plan;
+    CPlaceholderGroup group;
+    CSearchResult* results;
+    int64_t num_segments;
+    int64_t* slice_nqs;
+    int64_t num_slices;
+    int64_t* slice_topks;
+    folly::CancellationToken token;
+};
+
+struct FastReduction {
+    bool is_string_pk;
+    bool element_level;
+    int64_t all_search_count;
+    std::vector<FastQuery> queries;
+};
+
+CStatus
+ReduceFastCore(const FastReduceInput& input, FastReduction& reduced) {
+    const auto& [trace,
+                 plan,
+                 group,
+                 results,
+                 num_segments,
+                 slice_nqs,
+                 num_slices,
+                 slice_topks,
+                 token] = input;
+    AssertInfo(plan && num_segments > 0 && num_segments <= INT32_MAX &&
+                   num_slices > 0 && slice_nqs && slice_topks,
+               "invalid fast reduce arguments");
+    milvus::futures::throwIfCancelled(token);
+    AssertSearchResultReadLeases(results, num_segments);
+    AssertInfo(!plan->plan_node_->search_info_.has_group_by(),
+               "fast reduce does not support group by");
+    auto field = plan->schema_->get_primary_field_id().value();
+    reduced.is_string_pk =
+        plan->schema_->GetFieldType(field) == milvus::DataType::VARCHAR;
+    std::vector<SearchResult*> original;
+    original.reserve(num_segments);
+    for (int64_t i = 0; i < num_segments; ++i) {
+        original.push_back(static_cast<SearchResult*>(results[i]));
+    }
+    auto nq = original.front()->total_nq_;
+    reduced.element_level = original.front()->element_level_;
+    for (auto* sr : original) {
+        AssertInfo(
+            sr->total_nq_ == nq && sr->element_level_ == reduced.element_level,
+            "inconsistent nq or element_level across segments");
+        AssertInfo(!sr->element_level_ ||
+                       sr->seg_offsets_.size() == sr->element_indices_.size(),
+                   "unaligned element indices");
+    }
+    auto surviving = original;
+    milvus::OpContext op_ctx(token);
+    op_ctx.runtime_load_priority = milvus::proto::common::LoadPriority::HIGH;
+    milvus::tracer::TraceContext trace_ctx{
+        trace.traceID, trace.spanID, trace.traceFlags};
+    for (int64_t s = 0; s < num_slices; ++s) {
+        AssertInfo(slice_nqs[s] >= 0 && slice_topks[s] >= 0,
+                   "negative slice nq or topk");
+    }
+    milvus::segcore::ReduceHelper helper(
+        surviving,
+        plan,
+        static_cast<const milvus::query::PlaceholderGroup*>(group),
+        slice_nqs,
+        slice_topks,
+        num_slices,
+        &trace_ctx,
+        &op_ctx);
+    helper.PreReduce(false);
+    reduced.all_search_count = helper.GetAllSearchCount();
+    auto& queries = reduced.queries;
+    queries.resize(nq);
+    FastPKColumns pk_columns;
+    if (reduced.is_string_pk) {
+        pk_columns.resize(num_segments);
+    }
+    std::vector<size_t> available(nq);
+    // PreReduce preserves the order of surviving pointers but compacts their indices.
+    size_t index = 0;
+    for (auto* sr : surviving) {
+        while (original[index] != sr) {
+            ++index;
+        }
+        for (float score : sr->distances_) {
+            if (!std::isfinite(score)) {
+                return milvus::FailureCStatus(milvus::UnexpectedError,
+                                              MILVUS_FAST_REDUCE_NONFINITE);
+            }
+        }
+        if (reduced.is_string_pk) {
+            auto* segment =
+                static_cast<milvus::segcore::SegmentInterface*>(sr->segment_);
+            if (auto* sealed =
+                    dynamic_cast<milvus::segcore::ChunkedSegmentSealedImpl*>(
+                        segment)) {
+                // The lease spans all refill rounds. Resolve the column once
+                // from the request snapshot, including for unpinned callers.
+                const auto& snapshot = sr->read_snapshot_;
+                pk_columns[index] =
+                    snapshot
+                        ? snapshot->GetDataScanResources(field)
+                        : sealed->CaptureReadSnapshot()->GetDataScanResources(
+                              field);
+            }
+        }
+        for (size_t q = 0; q < queries.size(); ++q) {
+            auto begin = sr->topk_per_nq_prefix_sum_[q],
+                 end = sr->topk_per_nq_prefix_sum_[q + 1];
+            if (begin != end) {
+                available[q] += end - begin;
+                queries[q].heap.push({sr->distances_[begin],
+                                      static_cast<int32_t>(index),
+                                      begin,
+                                      end});
+            }
+        }
+        ++index;
+    }
+    size_t qi = 0;
+    for (int64_t s = 0; s < num_slices; ++s) {
+        for (int64_t j = 0; j < slice_nqs[s]; ++j, ++qi) {
+            auto& query = queries[qi];
+            query.topk = slice_topks[s];
+            // Winners cannot exceed either bound, so borrowed string keys
+            // stay valid even for a sparse query with a large topK.
+            const auto cap = std::min(query.topk, available[qi]);
+            if (cap == 0) {
+                continue;
+            }
+            query.winners.reserve(cap);
+            if (reduced.is_string_pk) {
+                query.seen_strings.reserve(cap);
+            } else {
+                query.seen_ints.reserve(cap);
+            }
+        }
+    }
+    for (;;) {
+        milvus::futures::throwIfCancelled(token);
+        bool pulled = false;
+        for (auto& query : queries) {
+            PullFastCandidates(query, original);
+            pulled |= !query.round.empty();
+        }
+        if (!pulled) {
+            break;
+        }
+        FillFastCandidatePKs(queries, original, pk_columns, plan, op_ctx);
+        for (auto& query : queries) {
+            SelectFastWinners(query);
+        }
+    }
+    return milvus::SuccessCStatus();
+}
+
+CStatus
+ReduceSearchResultsFastImpl(const FastReduceInput& input,
+                            CFastReduceResult& out) {
+    FastReduction reduced;
+    auto status = ReduceFastCore(input, reduced);
+    if (status.error_code != 0) {
+        return status;
+    }
+    out.is_string_pk = reduced.is_string_pk;
+    out.element_level = reduced.element_level;
+    out.all_search_count = reduced.all_search_count;
+    out.has_target_entries = !input.plan->target_entries_.empty();
+    PackFastResult(reduced.queries, out);
+    return milvus::SuccessCStatus();
+}
+
+void
+BuildFastSlice(const FastReduceInput& input,
+               const FastReduction& reduced,
+               int64_t slice,
+               size_t first_query,
+               milvus::proto::schema::SearchResultData& data) {
+    const auto nq = input.slice_nqs[slice];
+    data.set_num_queries(nq);
+    data.set_top_k(input.slice_topks[slice]);
+    data.set_all_search_count(reduced.all_search_count);
+    size_t rows = 0;
+    for (int64_t q = 0; q < nq; ++q) {
+        const auto count = reduced.queries[first_query + q].winners.size();
+        data.add_topks(count);
+        rows += count;
+    }
+    AssertInfo(rows <= INT_MAX, "too many fast reduce rows in one slice");
+    data.mutable_scores()->Reserve(rows);
+    // Select the IDs oneof even for an empty result.
+    auto* ids = data.mutable_ids();
+    auto* strings =
+        reduced.is_string_pk ? ids->mutable_str_id()->mutable_data() : nullptr;
+    auto* integers =
+        reduced.is_string_pk ? nullptr : ids->mutable_int_id()->mutable_data();
+    if (strings) {
+        strings->Reserve(rows);
+    } else {
+        integers->Reserve(rows);
+    }
+    auto* elements = reduced.element_level && rows > 0
+                         ? data.mutable_element_indices()->mutable_data()
+                         : nullptr;
+    if (elements) {
+        elements->Reserve(rows);
+    }
+    const bool with_fields = !input.plan->target_entries_.empty();
+    std::vector<int32_t> indices;
+    std::vector<int64_t> offsets;
+    if (with_fields) {
+        indices.reserve(rows);
+        offsets.reserve(rows);
+    }
+    for (int64_t q = 0; q < nq; ++q) {
+        for (const auto& hit : reduced.queries[first_query + q].winners) {
+            data.add_scores(hit.score);
+            if (strings) {
+                *strings->Add() = std::get<std::string>(hit.pk);
+            } else {
+                integers->Add(std::get<int64_t>(hit.pk));
+            }
+            if (elements) {
+                elements->Add(hit.element);
+            }
+            if (with_fields) {
+                indices.push_back(hit.segment);
+                offsets.push_back(hit.offset);
+            }
+        }
+    }
+    if (with_fields) {
+        AppendOrderedOutputFields(input.results,
+                                  input.num_segments,
+                                  input.plan,
+                                  indices.data(),
+                                  offsets.data(),
+                                  rows,
+                                  input.token,
+                                  data);
+    }
+}
+
+CStatus
+ReduceAndSerializeSearchResultsFastImpl(const FastReduceInput& input,
+                                        CFastSerializedReduceResult& out) {
+    FastReduction reduced;
+    auto status = ReduceFastCore(input, reduced);
+    if (status.error_code != 0) {
+        return status;
+    }
+    out.num_slices = input.num_slices;
+    out.all_search_count = reduced.all_search_count;
+    out.slice_offsets = AllocateFastColumn<int64_t>(size_t(out.num_slices) + 1);
+    out.slice_offsets[0] = 0;
+    std::vector<milvus::proto::schema::SearchResultData> slices(out.num_slices);
+    size_t first_query = 0;
+    for (int64_t s = 0; s < out.num_slices; ++s) {
+        milvus::futures::throwIfCancelled(input.token);
+        BuildFastSlice(input, reduced, s, first_query, slices[s]);
+        first_query += input.slice_nqs[s];
+        const auto size = slices[s].ByteSizeLong();
+        AssertInfo(
+            size <= INT_MAX &&
+                out.slice_offsets[s] <= INT64_MAX - static_cast<int64_t>(size),
+            "fast reduce proto exceeds serialization limit");
+        out.slice_offsets[s + 1] = out.slice_offsets[s] + size;
+    }
+    // Release winner strings and dedup tables before allocating the wire buffer.
+    reduced.queries.clear();
+    milvus::futures::throwIfCancelled(input.token);
+    out.data = AllocateFastColumn<uint8_t>(out.slice_offsets[out.num_slices]);
+    for (int64_t s = 0; s < out.num_slices; ++s) {
+        milvus::futures::throwIfCancelled(input.token);
+        auto* end = slices[s].SerializeWithCachedSizesToArray(
+            out.data + out.slice_offsets[s]);
+        AssertInfo(end == out.data + out.slice_offsets[s + 1],
+                   "failed to serialize fast reduce slice {}",
+                   s);
+    }
+    return milvus::SuccessCStatus();
+}
+
+template <typename Result>
+CStatus
+RunFastReduce(const FastReduceInput& input,
+              Result* out,
+              CStatus (*reduce)(const FastReduceInput&, Result&),
+              void (*release)(Result*)) {
+    try {
+        AssertInfo(out, "invalid fast reduce arguments");
+        auto guard = folly::makeGuard([&] { release(out); });
+        auto status = reduce(input, *out);
+        if (status.error_code == 0) {
+            guard.dismiss();
+        }
+        return status;
+    } catch (folly::FutureCancellation& e) {
+        return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
+    }
+    CGO_CATCH_AND_RETURN_CSTATUS
+}
+}  // namespace
+
 CStatus
 ReduceSearchResultsFast(CTraceContext trace,
                         CSearchPlan c_plan,
@@ -1936,126 +2288,46 @@ ReduceSearchResultsFast(CTraceContext trace,
                         CFastReduceResult* out,
                         void* source) {
     SCOPE_CGO_CALL_METRIC();
-    try {
-        AssertInfo(c_plan && out && num_segments > 0 &&
-                       num_segments <= INT32_MAX && num_slices > 0 &&
-                       slice_nqs && slice_topks,
-                   "invalid fast reduce arguments");
-        auto guard = folly::makeGuard([&] { FreeFastReduceResult(out); });
-        auto token =
-            source ? static_cast<folly::CancellationSource*>(source)->getToken()
-                   : folly::CancellationToken();
-        milvus::futures::throwIfCancelled(token);
-        AssertSearchResultReadLeases(results, num_segments);
-        auto* plan = static_cast<milvus::query::Plan*>(c_plan);
-        AssertInfo(!plan->plan_node_->search_info_.has_group_by(),
-                   "fast reduce does not support group by");
-        auto field = plan->schema_->get_primary_field_id().value();
-        out->is_string_pk =
-            plan->schema_->GetFieldType(field) == milvus::DataType::VARCHAR;
-        out->has_target_entries = !plan->target_entries_.empty();
-        std::vector<SearchResult*> original;
-        original.reserve(num_segments);
-        for (int64_t i = 0; i < num_segments; ++i) {
-            original.push_back(static_cast<SearchResult*>(results[i]));
-        }
-        auto nq = original.front()->total_nq_;
-        out->element_level = original.front()->element_level_;
-        for (auto* sr : original) {
-            AssertInfo(
-                sr->total_nq_ == nq && sr->element_level_ == out->element_level,
-                "inconsistent nq or element_level across segments");
-            AssertInfo(!sr->element_level_ || sr->seg_offsets_.size() ==
-                                                  sr->element_indices_.size(),
-                       "unaligned element indices");
-        }
-        auto surviving = original;
-        milvus::OpContext op_ctx(token);
-        op_ctx.runtime_load_priority =
-            milvus::proto::common::LoadPriority::HIGH;
-        milvus::tracer::TraceContext trace_ctx{
-            trace.traceID, trace.spanID, trace.traceFlags};
-        for (int64_t s = 0; s < num_slices; ++s) {
-            AssertInfo(slice_nqs[s] >= 0 && slice_topks[s] >= 0,
-                       "negative slice nq or topk");
-        }
-        milvus::segcore::ReduceHelper helper(
-            surviving,
-            plan,
-            static_cast<const milvus::query::PlaceholderGroup*>(group),
-            slice_nqs,
-            slice_topks,
-            num_slices,
-            &trace_ctx,
-            &op_ctx);
-        helper.PreReduce(false);
-        out->all_search_count = helper.GetAllSearchCount();
-        std::vector<FastQuery> queries(nq);
-        std::vector<size_t> available(nq);
-        // PreReduce preserves the order of surviving pointers but compacts their indices.
-        size_t index = 0;
-        for (auto* sr : surviving) {
-            while (original[index] != sr) {
-                ++index;
-            }
-            for (float score : sr->distances_) {
-                if (!std::isfinite(score)) {
-                    return milvus::FailureCStatus(milvus::UnexpectedError,
-                                                  MILVUS_FAST_REDUCE_NONFINITE);
-                }
-            }
-            for (size_t q = 0; q < queries.size(); ++q) {
-                auto begin = sr->topk_per_nq_prefix_sum_[q],
-                     end = sr->topk_per_nq_prefix_sum_[q + 1];
-                if (begin != end) {
-                    available[q] += end - begin;
-                    queries[q].heap.push({sr->distances_[begin],
-                                          static_cast<int32_t>(index),
-                                          begin,
-                                          end});
-                }
-            }
-            ++index;
-        }
-        size_t qi = 0;
-        for (int64_t s = 0; s < num_slices; ++s) {
-            for (int64_t j = 0; j < slice_nqs[s]; ++j, ++qi) {
-                auto& query = queries[qi];
-                query.topk = slice_topks[s];
-                // Winners cannot exceed either bound, so borrowed string keys
-                // stay valid even for a sparse query with a large topK.
-                const auto cap = std::min(query.topk, available[qi]);
-                if (cap == 0) {
-                    continue;
-                }
-                query.winners.reserve(cap);
-                if (out->is_string_pk) {
-                    query.seen_strings.reserve(cap);
-                } else {
-                    query.seen_ints.reserve(cap);
-                }
-            }
-        }
-        for (;;) {
-            milvus::futures::throwIfCancelled(token);
-            bool pulled = false;
-            for (auto& query : queries) {
-                PullFastCandidates(query, original);
-                pulled |= !query.round.empty();
-            }
-            if (!pulled) {
-                break;
-            }
-            FillFastCandidatePKs(queries, original, plan, op_ctx);
-            for (auto& query : queries) {
-                SelectFastWinners(query);
-            }
-        }
-        PackFastResult(queries, *out);
-        guard.dismiss();
-        return milvus::SuccessCStatus();
-    } catch (folly::FutureCancellation& e) {
-        return milvus::FailureCStatus(milvus::ErrorCode::FollyCancel, e.what());
-    }
-    CGO_CATCH_AND_RETURN_CSTATUS
+    return RunFastReduce(
+        {trace,
+         static_cast<milvus::query::Plan*>(c_plan),
+         group,
+         results,
+         num_segments,
+         slice_nqs,
+         num_slices,
+         slice_topks,
+         source ? static_cast<folly::CancellationSource*>(source)->getToken()
+                : folly::CancellationToken()},
+        out,
+        ReduceSearchResultsFastImpl,
+        FreeFastReduceResult);
+}
+
+CStatus
+ReduceAndSerializeSearchResultsFast(CTraceContext trace,
+                                    CSearchPlan c_plan,
+                                    CPlaceholderGroup group,
+                                    CSearchResult* results,
+                                    int64_t num_segments,
+                                    int64_t* slice_nqs,
+                                    int64_t num_slices,
+                                    int64_t* slice_topks,
+                                    CFastSerializedReduceResult* out,
+                                    void* source) {
+    SCOPE_CGO_CALL_METRIC();
+    return RunFastReduce(
+        {trace,
+         static_cast<milvus::query::Plan*>(c_plan),
+         group,
+         results,
+         num_segments,
+         slice_nqs,
+         num_slices,
+         slice_topks,
+         source ? static_cast<folly::CancellationSource*>(source)->getToken()
+                : folly::CancellationToken()},
+        out,
+        ReduceAndSerializeSearchResultsFastImpl,
+        FreeFastSerializedReduceResult);
 }

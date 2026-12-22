@@ -147,6 +147,31 @@ ReduceSearchResultsFast(CTraceContext trace,
 void
 FreeFastReduceResult(CFastReduceResult* out);
 
+// Caller supplies a zero-initialized result and releases it with
+// FreeFastSerializedReduceResult. Each [slice_offsets[s], slice_offsets[s+1])
+// is one serialized SearchResultData message in request order.
+typedef struct CFastSerializedReduceResult {
+    uint8_t* data;
+    int64_t* slice_offsets;  // num_slices + 1 entries
+    int64_t num_slices;
+    int64_t all_search_count;
+} CFastSerializedReduceResult;
+
+CStatus
+ReduceAndSerializeSearchResultsFast(CTraceContext trace,
+                                    CSearchPlan plan,
+                                    CPlaceholderGroup placeholder_group,
+                                    CSearchResult* results,
+                                    int64_t num_segments,
+                                    int64_t* slice_nqs,
+                                    int64_t num_slices,
+                                    int64_t* slice_topks,
+                                    CFastSerializedReduceResult* out,
+                                    void* cancellation_source);
+
+void
+FreeFastSerializedReduceResult(CFastSerializedReduceResult* out);
+
 // Read post-search metadata from a SearchResult in a single CGO call.
 // All four outputs are populated unconditionally:
 //   - has_group_by: true when the plan enabled group-by and the

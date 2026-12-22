@@ -342,6 +342,18 @@ class BlockingSearchOutputColumn : public ChunkedColumnInterface {
     }
 
     void
+    BulkRawStringAt(milvus::OpContext* ctx,
+                    std::function<void(std::string_view, size_t, bool)> fn,
+                    const int64_t* offsets,
+                    int64_t count) const override {
+        before_read_(ctx);
+        column_->BulkRawStringAt(ctx, std::move(fn), offsets, count);
+        if (after_read_) {
+            after_read_(ctx);
+        }
+    }
+
+    void
     BulkPrimitiveValueAt(milvus::OpContext* op_ctx,
                          void* dst,
                          const int64_t* offsets,
@@ -5189,6 +5201,291 @@ TEST(SearchResultExport, FastReduceRefillAndElementTies) {
     }
 }
 
+TEST(SearchResultExport, FastSerializedSlicesMatchOrderedFields) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    for (bool strings : {false, true}) {
+        auto schema = std::make_shared<Schema>();
+        auto pk = schema->AddDebugField(
+            "pk", strings ? DataType::VARCHAR : DataType::INT64);
+        schema->set_primary_field_id(pk);
+        auto label = schema->AddDebugField("label", DataType::VARCHAR);
+        auto nullable =
+            schema->AddDebugField("nullable", DataType::INT64, true);
+        auto vec = schema->AddDebugField(
+            "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+        auto data = DataGen(schema, 100, 1);
+        auto first = CreateSealedWithFieldDataLoaded(schema, data);
+        auto second = CreateSealedWithFieldDataLoaded(schema, data);
+        auto bytes = BuildSimpleVectorSearchPlan(vec, 3);
+        auto plan = milvus::query::CreateSearchPlanByExpr(
+            schema, bytes.data(), bytes.size());
+        int64_t nqs[] = {1, 2}, ks[] = {1, 3};
+        for (bool elements : {false, true}) {
+            for (bool fields : {false, true}) {
+                plan->target_entries_.clear();
+                if (fields) {
+                    plan->target_entries_ = {vec, nullable, label, pk};
+                }
+                // PreReduce removes invalid offsets in place. Give each API
+                // its own padded inputs, including a completely empty slice.
+                SearchResult legacy[2], fused[2];
+                for (auto* pair : {legacy, fused}) {
+                    AttachSealedRequestLease(pair[0], first.get());
+                    AttachSealedRequestLease(pair[1], second.get(), false);
+                    for (int i = 0; i < 2; ++i) {
+                        auto& sr = pair[i];
+                        sr.total_nq_ = 3;
+                        sr.unity_topK_ = 3;
+                        sr.total_data_cnt_ = 100;
+                        sr.element_level_ = elements;
+                        sr.seg_offsets_ = {INVALID_SEG_OFFSET,
+                                           INVALID_SEG_OFFSET,
+                                           INVALID_SEG_OFFSET,
+                                           0,
+                                           i ? 2 : 1,
+                                           99,
+                                           3,
+                                           3,
+                                           4};
+                        sr.distances_ = {
+                            0, 0, 0, 1, i ? .7f : .8f, .6f, 1, 1, .5f};
+                        if (elements) {
+                            sr.element_indices_ = {
+                                0, 0, 0, 0, 0, 0, 9, i ? 2 : 3, 1};
+                        }
+                    }
+                }
+                CSearchResult old_input[] = {&legacy[0], &legacy[1]};
+                CSearchResult input[] = {&fused[0], &fused[1]};
+                CFastReduceResult old{};
+                CFastSerializedReduceResult out{};
+                auto cleanup = folly::makeGuard([&] {
+                    FreeFastReduceResult(&old);
+                    FreeFastSerializedReduceResult(&out);
+                });
+                auto status = ReduceSearchResultsFast({},
+                                                      plan.get(),
+                                                      nullptr,
+                                                      old_input,
+                                                      2,
+                                                      nqs,
+                                                      2,
+                                                      ks,
+                                                      &old,
+                                                      nullptr);
+                ASSERT_EQ(status.error_code, 0) << status.error_msg;
+                status = ReduceAndSerializeSearchResultsFast({},
+                                                             plan.get(),
+                                                             nullptr,
+                                                             input,
+                                                             2,
+                                                             nqs,
+                                                             2,
+                                                             ks,
+                                                             &out,
+                                                             nullptr);
+                ASSERT_EQ(status.error_code, 0) << status.error_msg;
+                ASSERT_EQ(out.num_slices, 2);
+                EXPECT_EQ(out.all_search_count, 200);
+                ASSERT_EQ(out.slice_offsets[0], 0);
+                int64_t q = 0, row = 0;
+                for (int s = 0; s < 2; ++s) {
+                    proto::schema::SearchResultData got, want;
+                    auto start = out.slice_offsets[s];
+                    ASSERT_GT(out.slice_offsets[s + 1], start);
+                    ASSERT_TRUE(got.ParseFromArray(
+                        out.data + start, out.slice_offsets[s + 1] - start));
+                    auto begin = row;
+                    for (int j = 0; j < nqs[s]; ++j) {
+                        row += old.topks[q + j];
+                    }
+                    if (fields) {
+                        CProto blob{};
+                        status =
+                            FillOutputFieldsOrdered(old_input,
+                                                    2,
+                                                    plan.get(),
+                                                    old.seg_indices + begin,
+                                                    old.seg_offsets + begin,
+                                                    row - begin,
+                                                    &blob,
+                                                    nullptr);
+                        ASSERT_EQ(status.error_code, 0) << status.error_msg;
+                        auto release = folly::makeGuard(
+                            [&] { free(const_cast<void*>(blob.proto_blob)); });
+                        ASSERT_TRUE(want.ParseFromArray(blob.proto_blob,
+                                                        blob.proto_size));
+                        ASSERT_EQ(got.fields_data_size(), 4);
+                        EXPECT_TRUE(got.fields_data(0).has_vectors());
+                        EXPECT_TRUE(
+                            got.fields_data(2).scalars().has_string_data());
+                    }
+                    want.set_num_queries(nqs[s]);
+                    want.set_top_k(ks[s]);
+                    want.set_all_search_count(old.all_search_count);
+                    for (int j = 0; j < nqs[s]; ++j) {
+                        want.add_topks(old.topks[q++]);
+                    }
+                    if (strings) {
+                        auto* ids = want.mutable_ids()->mutable_str_id();
+                        for (auto r = begin; r < row; ++r) {
+                            ids->add_data(
+                                old.str_id_data + old.str_id_offsets[r],
+                                old.str_id_offsets[r + 1] -
+                                    old.str_id_offsets[r]);
+                        }
+                    } else {
+                        auto* ids = want.mutable_ids()->mutable_int_id();
+                        for (auto r = begin; r < row; ++r) {
+                            ids->add_data(old.int64_ids[r]);
+                        }
+                    }
+                    for (auto r = begin; r < row; ++r) {
+                        want.add_scores(old.scores[r]);
+                        if (elements) {
+                            want.mutable_element_indices()->add_data(
+                                old.element_indices[r]);
+                        }
+                    }
+                    if (s == 1) {
+                        // Query 1 wins offsets 0, 1, 2 after the duplicate
+                        // at offset 0 forces a refill across segments.
+                        ASSERT_EQ(got.topks_size(), 2);
+                        EXPECT_EQ(got.topks(0), 3);
+                        EXPECT_EQ(got.topks(1), elements ? 3 : 2);
+                        if (fields) {
+                            const auto& scalar = got.fields_data(1).scalars();
+                            ASSERT_GE(scalar.valid_data_size(), 3);
+                            EXPECT_TRUE(scalar.valid_data(0));
+                            EXPECT_FALSE(scalar.valid_data(1));
+                            EXPECT_TRUE(scalar.valid_data(2));
+                        }
+                        if (elements) {
+                            ASSERT_EQ(got.element_indices().data_size(), 6);
+                            EXPECT_EQ(got.element_indices().data(3), 2);
+                            EXPECT_EQ(got.element_indices().data(4), 3);
+                            EXPECT_EQ(got.element_indices().data(5), 9);
+                        }
+                    }
+                    EXPECT_EQ(got.SerializeAsString(),
+                              want.SerializeAsString());
+                    EXPECT_EQ(got.has_element_indices(), elements && s == 1);
+                    EXPECT_EQ(got.ids().has_str_id(), strings);
+                    EXPECT_EQ(got.ids().has_int_id(), !strings);
+                }
+                EXPECT_EQ(row, old.total_rows);
+                FreeFastSerializedReduceResult(&out);
+                EXPECT_EQ(out.data, nullptr);
+                EXPECT_EQ(out.slice_offsets, nullptr);
+            }
+        }
+    }
+}
+
+TEST(SearchResultExport, FastSerializedStringRefillsAccumulateStorageCost) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::VARCHAR);
+    schema->set_primary_field_id(pk);
+    auto vec = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto data = DataGen(schema, 16, 1);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    int reads = 0;
+    int64_t remote = 0, total = 0;
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->fields[pk] = std::make_shared<BlockingSearchOutputColumn>(
+        runtime->fields.at(pk),
+        [&](OpContext* ctx) {
+            ++reads;
+            ctx->storage_usage.scanned_cold_bytes += 7;
+            ctx->storage_usage.scanned_total_bytes += 11;
+        },
+        [&](OpContext* ctx) {
+            remote += ctx->storage_usage.scanned_cold_bytes.load();
+            total += ctx->storage_usage.scanned_total_bytes.load();
+        });
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    auto bytes = BuildSimpleVectorSearchPlan(vec, 2);
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        schema, bytes.data(), bytes.size());
+    SearchResult sr;
+    AttachSealedRequestLease(sr, segment.get());
+    sr.search_storage_cost_.scanned_remote_bytes = 3;
+    sr.search_storage_cost_.scanned_total_bytes = 5;
+    sr.total_nq_ = 1;
+    sr.unity_topK_ = 9;
+    sr.seg_offsets_ = {0, 0, 0, 0, 0, 0, 0, 0, 1};
+    sr.distances_ = {9, 8, 7, 6, 5, 4, 3, 2, 1};
+    CSearchResult input[] = {&sr};
+    int64_t nq = 1, k = 2;
+    CFastSerializedReduceResult out{};
+    auto guard =
+        folly::makeGuard([&] { FreeFastSerializedReduceResult(&out); });
+    auto status = ReduceAndSerializeSearchResultsFast(
+        {}, plan.get(), nullptr, input, 1, &nq, 1, &k, &out, nullptr);
+    ASSERT_EQ(status.error_code, 0) << status.error_msg;
+    EXPECT_EQ(reads, 4);
+    EXPECT_EQ(sr.search_storage_cost_.scanned_remote_bytes, 3 + remote);
+    EXPECT_EQ(sr.search_storage_cost_.scanned_total_bytes, 5 + total);
+    proto::schema::SearchResultData decoded;
+    ASSERT_TRUE(decoded.ParseFromArray(out.data, out.slice_offsets[1]));
+    auto keys = data.get_col<std::string>(pk);
+    ASSERT_EQ(decoded.ids().str_id().data_size(), 2);
+    EXPECT_EQ(decoded.ids().str_id().data(0), keys[0]);
+    EXPECT_EQ(decoded.ids().str_id().data(1), keys[1]);
+}
+
+TEST(SearchResultExport, FastSerializedCancelDuringMaterialization) {
+    using namespace milvus;
+    using namespace milvus::segcore;
+    auto schema = std::make_shared<Schema>();
+    auto pk = schema->AddDebugField("pk", DataType::INT64);
+    schema->set_primary_field_id(pk);
+    auto label = schema->AddDebugField("label", DataType::INT64);
+    auto vec = schema->AddDebugField(
+        "vector", DataType::VECTOR_FLOAT, 16, knowhere::metric::L2);
+    auto data = DataGen(schema, 4);
+    auto segment = CreateSealedWithFieldDataLoaded(schema, data);
+    auto* sealed = dynamic_cast<ChunkedSegmentSealedImpl*>(segment.get());
+    ASSERT_NE(sealed, nullptr);
+    sealed->SetUseTakeForOutputForTesting(false);
+    folly::CancellationSource source;
+    auto runtime = sealed->TestCloneMutableRuntimeResourceState();
+    runtime->fields[label] = std::make_shared<BlockingSearchOutputColumn>(
+        runtime->fields.at(label), [&](OpContext* ctx) {
+            source.requestCancellation();
+            CheckCancellation(ctx, sealed->get_segment_id(), "cancel output");
+        });
+    sealed->TestPublishRuntimeResourceState(std::move(runtime));
+    auto bytes = BuildSimpleVectorSearchPlan(vec, 1);
+    auto plan = milvus::query::CreateSearchPlanByExpr(
+        schema, bytes.data(), bytes.size());
+    plan->target_entries_ = {label};
+    SearchResult sr;
+    AttachSealedRequestLease(sr, segment.get());
+    sr.total_nq_ = 2;
+    sr.unity_topK_ = 1;
+    sr.seg_offsets_ = {INVALID_SEG_OFFSET, 1};
+    sr.distances_ = {0, 1};
+    CSearchResult input[] = {&sr};
+    int64_t nqs[] = {1, 1}, ks[] = {1, 1};
+    CFastSerializedReduceResult out{};
+    auto cleanup =
+        folly::makeGuard([&] { FreeFastSerializedReduceResult(&out); });
+    auto status = ReduceAndSerializeSearchResultsFast(
+        {}, plan.get(), nullptr, input, 1, nqs, 2, ks, &out, &source);
+    ASSERT_EQ(status.error_code, milvus::FollyCancel);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(out.num_slices, 0);
+    EXPECT_EQ(out.slice_offsets, nullptr);
+    EXPECT_EQ(out.data, nullptr);
+}
+
 TEST(SearchResultExport, FastReduceEmptyCancellationAndInvalidScores) {
     using namespace milvus;
     using namespace milvus::segcore;
@@ -5223,8 +5520,27 @@ TEST(SearchResultExport, FastReduceEmptyCancellationAndInvalidScores) {
     folly::CancellationSource cancel;
     cancel.requestCancellation();
     status = run(&cancel);
-    EXPECT_EQ(status.error_code, milvus::FollyCancel);
+    ASSERT_EQ(status.error_code, milvus::FollyCancel);
     free(const_cast<char*>(status.error_msg));
+    CFastSerializedReduceResult serialized{};
+    auto cleanup =
+        folly::makeGuard([&] { FreeFastSerializedReduceResult(&serialized); });
+    auto serialize = [&](void* source) {
+        return ReduceAndSerializeSearchResultsFast({},
+                                                   plan.get(),
+                                                   nullptr,
+                                                   input,
+                                                   1,
+                                                   &one,
+                                                   1,
+                                                   &one,
+                                                   &serialized,
+                                                   source);
+    };
+    status = serialize(&cancel);
+    ASSERT_EQ(status.error_code, milvus::FollyCancel);
+    free(const_cast<char*>(status.error_msg));
+    EXPECT_EQ(serialized.slice_offsets, nullptr);
     for (float bad : {std::numeric_limits<float>::infinity(),
                       std::numeric_limits<float>::quiet_NaN()}) {
         sr.unity_topK_ = 1;
@@ -5235,6 +5551,12 @@ TEST(SearchResultExport, FastReduceEmptyCancellationAndInvalidScores) {
         EXPECT_STREQ(status.error_msg, MILVUS_FAST_REDUCE_NONFINITE);
         free(const_cast<char*>(status.error_msg));
         EXPECT_EQ(out.topks, nullptr);
+        status = serialize(nullptr);
+        ASSERT_NE(status.error_code, 0);
+        EXPECT_STREQ(status.error_msg, MILVUS_FAST_REDUCE_NONFINITE);
+        free(const_cast<char*>(status.error_msg));
+        EXPECT_EQ(serialized.data, nullptr);
+        EXPECT_EQ(serialized.slice_offsets, nullptr);
     }
 }
 

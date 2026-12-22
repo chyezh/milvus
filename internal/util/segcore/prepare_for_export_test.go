@@ -23,8 +23,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/pkg/v3/util/merr"
+	"github.com/milvus-io/milvus/pkg/v3/util/resource"
 )
 
 // Functional correctness of PrepareSearchResultsForExport (filter + fill_pk +
@@ -180,4 +182,54 @@ func TestFastReduceValidationAndNativeFailure(t *testing.T) {
 	// plan is dereferenced. Preserve the native failure across the wrapper.
 	_, err = segcore.ReduceSearchResultsFast(t.Context(), plan, placeholder, []*segcore.SearchResult{{}}, []int64{1}, []int64{1})
 	require.ErrorContains(t, err, "null search result")
+}
+
+func TestSerializedFastReduceValidationAndNativeFailure(t *testing.T) {
+	plan := segcore.NewDummySearchPlanForTest(t)
+	placeholder := segcore.NewDummyPlaceholderGroupForTest()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	blobs, err := segcore.ReduceAndSerializeSearchResultsFast(ctx, plan, placeholder, nil, nil, nil)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, blobs)
+
+	results := []*segcore.SearchResult{{}}
+	blobs, err = segcore.ReduceAndSerializeSearchResultsFast(t.Context(), plan, placeholder, results, []int64{1, 2}, []int64{3})
+	require.ErrorIs(t, err, merr.ErrParameterInvalid)
+	require.Nil(t, blobs)
+
+	// The native lease check rejects this null result before reading the dummy plan.
+	blobs, err = segcore.ReduceAndSerializeSearchResultsFast(t.Context(), plan, placeholder, results, []int64{1}, []int64{3})
+	require.ErrorContains(t, err, "null search result")
+	require.Nil(t, blobs)
+}
+
+func TestSerializedFastReduceGrowingSliceOwnership(t *testing.T) {
+	collection, segment, req := newBoostScoreTestContext(t)
+	defer collection.Release()
+	defer segment.Release()
+	defer req.Delete()
+	result, err := segment.Search(t.Context(), req)
+	require.NoError(t, err)
+	defer result.Release()
+
+	blobs, err := segcore.ReduceAndSerializeSearchResultsFast(t.Context(), req.Plan(), req.PlaceholderGroup(),
+		[]*segcore.SearchResult{result}, []int64{0, 1}, []int64{2, 1})
+	require.NoError(t, err)
+	require.Len(t, blobs, 2)
+	var empty, hit schemapb.SearchResultData
+	require.NoError(t, resource.UnmarshalSearchResultData(blobs[0], &empty))
+	require.Zero(t, empty.NumQueries)
+	require.Equal(t, int64(2), empty.TopK)
+	require.NotNil(t, empty.GetIds().GetIntId())
+	require.Empty(t, empty.Topks)
+
+	// An append to the first slice must leave the next wire message untouched.
+	require.Equal(t, len(blobs[0]), cap(blobs[0]))
+	blobs[0] = append(blobs[0], 0xff)
+	require.NoError(t, resource.UnmarshalSearchResultData(blobs[1], &hit))
+	require.Equal(t, []int64{1}, hit.Topks)
+	require.Len(t, hit.GetIds().GetIntId().GetData(), 1)
+	require.Len(t, hit.Scores, 1)
+	require.Equal(t, empty.AllSearchCount, hit.AllSearchCount)
 }

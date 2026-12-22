@@ -50,22 +50,62 @@ type FastReduceResult struct {
 }
 
 func ReduceSearchResultsFast(ctx context.Context, plan *SearchPlan, placeholderGroup unsafe.Pointer, results []*SearchResult, sliceNQs, sliceTopKs []int64) (*FastReduceResult, error) {
-	cResults, err := reduceInputs(ctx, plan, placeholderGroup, results, sliceNQs, sliceTopKs)
+	var out C.CFastReduceResult
+	defer C.FreeFastReduceResult(&out)
+	err := runFastReduce(ctx, plan, placeholderGroup, results, sliceNQs, sliceTopKs, func(trace C.CTraceContext, cResults *C.CSearchResult, source unsafe.Pointer) C.CStatus {
+		return C.ReduceSearchResultsFast(
+			trace, plan.cSearchPlan, C.CPlaceholderGroup(placeholderGroup),
+			cResults, C.int64_t(len(results)),
+			(*C.int64_t)(unsafe.Pointer(&sliceNQs[0])), C.int64_t(len(sliceNQs)),
+			(*C.int64_t)(unsafe.Pointer(&sliceTopKs[0])), &out, source,
+		)
+	})
 	if err != nil {
 		return nil, err
+	}
+	return copyFastResult(&out), nil
+}
+
+// ReduceAndSerializeSearchResultsFast returns one serialized SearchResultData
+// per slice. As with ReduceSearchResultsFast, the inputs are reduced in place.
+func ReduceAndSerializeSearchResultsFast(ctx context.Context, plan *SearchPlan, placeholderGroup unsafe.Pointer, results []*SearchResult, sliceNQs, sliceTopKs []int64) ([][]byte, error) {
+	var out C.CFastSerializedReduceResult
+	defer C.FreeFastSerializedReduceResult(&out)
+	err := runFastReduce(ctx, plan, placeholderGroup, results, sliceNQs, sliceTopKs, func(trace C.CTraceContext, cResults *C.CSearchResult, source unsafe.Pointer) C.CStatus {
+		return C.ReduceAndSerializeSearchResultsFast(
+			trace, plan.cSearchPlan, C.CPlaceholderGroup(placeholderGroup),
+			cResults, C.int64_t(len(results)),
+			(*C.int64_t)(unsafe.Pointer(&sliceNQs[0])), C.int64_t(len(sliceNQs)),
+			(*C.int64_t)(unsafe.Pointer(&sliceTopKs[0])), &out, source,
+		)
+	})
+	if err != nil {
+		return nil, err
+	}
+	offsets := unsafe.Slice((*int64)(unsafe.Pointer(out.slice_offsets)), int(out.num_slices)+1)
+	// Copy once before releasing the native buffer. Cap each slice so an
+	// append by one sub-task cannot overwrite another sub-task's result.
+	buf := append([]byte(nil), unsafe.Slice((*byte)(unsafe.Pointer(out.data)), offsets[out.num_slices])...)
+	blobs := make([][]byte, out.num_slices)
+	for i := range blobs {
+		end := offsets[i+1]
+		blobs[i] = buf[offsets[i]:end:end]
+	}
+	return blobs, nil
+}
+
+func runFastReduce(ctx context.Context, plan *SearchPlan, placeholderGroup unsafe.Pointer, results []*SearchResult, sliceNQs, sliceTopKs []int64,
+	call func(C.CTraceContext, *C.CSearchResult, unsafe.Pointer) C.CStatus,
+) error {
+	cResults, err := reduceInputs(ctx, plan, placeholderGroup, results, sliceNQs, sliceTopKs)
+	if err != nil {
+		return err
 	}
 	trace := ParseCTraceContext(ctx)
 	defer runtime.KeepAlive(trace)
 	guard := NewCancellationGuard(ctx)
 	defer guard.Close()
-	var out C.CFastReduceResult
-	defer C.FreeFastReduceResult(&out)
-	status := C.ReduceSearchResultsFast(
-		trace.ctx, plan.cSearchPlan, C.CPlaceholderGroup(placeholderGroup),
-		&cResults[0], C.int64_t(len(results)),
-		(*C.int64_t)(unsafe.Pointer(&sliceNQs[0])), C.int64_t(len(sliceNQs)),
-		(*C.int64_t)(unsafe.Pointer(&sliceTopKs[0])), &out, guard.Source(),
-	)
+	status := call(trace.ctx, &cResults[0], guard.Source())
 	runtime.KeepAlive(cResults)
 	runtime.KeepAlive(sliceNQs)
 	runtime.KeepAlive(sliceTopKs)
@@ -75,11 +115,11 @@ func ReduceSearchResultsFast(ctx context.Context, plan *SearchPlan, placeholderG
 	nonFinite := status.error_code != 0 && C.GoString(status.error_msg) == C.MILVUS_FAST_REDUCE_NONFINITE
 	if err := ConsumeCStatusIntoError(&status); err != nil {
 		if nonFinite {
-			return nil, merr.WrapErrFunctionFailed(err, "invalid reduce score")
+			return merr.WrapErrFunctionFailed(err, "invalid reduce score")
 		}
-		return nil, err
+		return err
 	}
-	return copyFastResult(&out), nil
+	return nil
 }
 
 func copyFastResult(out *C.CFastReduceResult) *FastReduceResult {

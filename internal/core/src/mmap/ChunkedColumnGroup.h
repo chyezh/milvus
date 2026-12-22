@@ -18,6 +18,7 @@
 #include <folly/io/IOBuf.h>
 #include <sys/mman.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +27,9 @@
 #include <memory>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include <cmath>
 
@@ -1053,19 +1056,44 @@ class ProxyChunkColumn : public ChunkedColumnInterface {
         group_->Prepare(op_ctx);
         auto [cids, offsets_in_chunk] = ToChunkIdAndOffset(offsets, count);
         auto ca = group_->GetGroupChunks(op_ctx, cids);
-        std::unordered_map<cachinglayer::cid_t, Chunk*> resolved;
-        resolved.reserve(std::min<int64_t>(
-            count, static_cast<int64_t>(group_->num_chunks())));
+        constexpr size_t kInlineChunkCacheSize = 16;
+        std::array<std::pair<cachinglayer::cid_t, Chunk*>,
+                   kInlineChunkCacheSize>
+            inline_cache;
+        size_t inline_size = 0;
+        std::optional<std::unordered_map<cachinglayer::cid_t, Chunk*>>
+            overflow_resolved;
+        auto resolve = [&](cachinglayer::cid_t cid) -> Chunk* {
+            if (!overflow_resolved) {
+                for (size_t j = 0; j < inline_size; ++j) {
+                    if (inline_cache[j].first == cid) {
+                        return inline_cache[j].second;
+                    }
+                }
+                if (inline_size < inline_cache.size()) {
+                    auto* chunk = ca->get_cell_of(cid)->GetChunkRaw(field_id_);
+                    inline_cache[inline_size++] = {cid, chunk};
+                    return chunk;
+                }
+                // Promote only on the first miss beyond the inline capacity.
+                overflow_resolved.emplace();
+                overflow_resolved->reserve(std::min<int64_t>(
+                    count, static_cast<int64_t>(group_->num_chunks())));
+                overflow_resolved->insert(inline_cache.begin(),
+                                          inline_cache.end());
+            }
+            auto [it, inserted] = overflow_resolved->try_emplace(cid, nullptr);
+            if (inserted) {
+                it->second = ca->get_cell_of(cid)->GetChunkRaw(field_id_);
+            }
+            return it->second;
+        };
         int64_t cached_cid = -1;
         Chunk* cached_chunk = nullptr;
         for (int64_t i = 0; i < count; i++) {
             auto cid = cids[i];
             if (int64_t(cid) != cached_cid) {
-                auto [it, inserted] = resolved.try_emplace(cid, nullptr);
-                if (inserted) {
-                    it->second = ca->get_cell_of(cid)->GetChunkRaw(field_id_);
-                }
-                cached_chunk = it->second;
+                cached_chunk = resolve(cid);
                 cached_cid = cid;
             }
             fn(cached_chunk, offsets_in_chunk[i], i);

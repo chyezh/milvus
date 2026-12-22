@@ -501,6 +501,43 @@ TEST_F(ChunkedColumnGroupTest, ProxyChunkColumn) {
     EXPECT_FALSE(proxy_string->IsNullable());
 }
 
+TEST_F(ChunkedColumnGroupTest, BulkStringInlineAndOverflowPreserveOrder) {
+    std::vector<std::unique_ptr<GroupChunk>> groups;
+    for (int i = 0; i < 18; ++i) {
+        std::unordered_map<FieldId, std::shared_ptr<Chunk>> chunks;
+        chunks[FieldId(2)] = create_chunk_string(
+            {std::to_string(2 * i), std::to_string(2 * i + 1)});
+        groups.push_back(std::make_unique<GroupChunk>(std::move(chunks)));
+    }
+    auto translator = std::make_unique<TestGroupChunkTranslator>(
+        1, std::vector<int64_t>(18, 2), "bulk_string_cache", std::move(groups));
+    auto group = std::make_shared<ChunkedColumnGroup>(std::move(translator));
+    ProxyChunkColumn column(group, FieldId(2), string_field_meta);
+    std::vector<int64_t> offsets;
+    for (int i = 0; i < 16; ++i) {
+        offsets.push_back(2 * i + 1);
+    }
+    offsets.insert(offsets.end(), {30, 0, 7, 1});
+    auto check = [&] {
+        size_t next = 0;
+        column.BulkRawStringAt(
+            nullptr,
+            [&](std::string_view value, size_t index, bool valid) {
+                ASSERT_LT(index, offsets.size());
+                EXPECT_EQ(index, next++);
+                EXPECT_TRUE(valid);
+                EXPECT_EQ(value, std::to_string(offsets[index]));
+            },
+            offsets.data(),
+            offsets.size());
+        EXPECT_EQ(next, offsets.size());
+    };
+    check();
+    // Revisit both migrated and newly inserted chunks after promotion.
+    offsets.insert(offsets.end(), {33, 0, 35, 34, 31, 32, 1});
+    check();
+}
+
 TEST_F(ChunkedColumnGroupTest, EagerConstructionForwardsOpContextToSyncWarmup) {
     class ContextObservingGroupTranslator : public TestGroupChunkTranslator {
      public:
