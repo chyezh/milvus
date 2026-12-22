@@ -2232,6 +2232,9 @@ ReduceAndSerializeSearchResultsFastImpl(const FastReduceInput& input,
     for (int64_t s = 0; s < out.num_slices; ++s) {
         milvus::futures::throwIfCancelled(input.token);
         BuildFastSlice(input, reduced, s, first_query, slices[s]);
+        for (auto& field_data : *slices[s].mutable_fields_data()) {
+            milvus::SyncFieldDataRowValidData(&field_data);
+        }
         first_query += input.slice_nqs[s];
         const auto size = slices[s].ByteSizeLong();
         AssertInfo(
