@@ -803,10 +803,11 @@ func getPrimaryKeysFromUnaryRangeExpr(schema *schemapb.CollectionSchema, unaryRa
 
 func getPrimaryKeysFromTermExpr(schema *schemapb.CollectionSchema, termExpr *planpb.Expr_TermExpr) (pks *schemapb.IDs, pkCount int64, err error) {
 	pks = &schemapb.IDs{}
-	pkCount = int64(len(termExpr.TermExpr.Values))
+	pkCount = int64(termExpr.TermExpr.ValueCount())
 	switch termExpr.TermExpr.ColumnInfo.GetDataType() {
 	case schemapb.DataType_Int64:
-		ids := make([]int64, 0)
+		ids := make([]int64, 0, pkCount)
+		ids = append(ids, termExpr.TermExpr.PackedValues()...)
 		for _, v := range termExpr.TermExpr.Values {
 			ids = append(ids, v.GetInt64Val())
 		}

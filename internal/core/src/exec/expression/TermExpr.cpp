@@ -39,6 +39,7 @@
 #include "folly/FBVector.h"
 #include "glog/logging.h"
 #include "monitor/Monitor.h"
+#include "index/ScalarIndexSort.h"
 #include "index/json_stats/JsonKeyStats.h"
 #include "index/json_stats/utils.h"
 #include "log/Log.h"
@@ -141,7 +142,11 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
             break;
         }
         case DataType::ARRAY: {
-            if (expr_->vals_.size() == 0) {
+            if (expr_->UseInt64Values()) {
+                result = ExecVisitorImplTemplateArray<int64_t>(context);
+                break;
+            }
+            if (expr_->vals_.empty()) {
                 result = ExecVisitorImplTemplateArray<bool>(context);
                 break;
             }
@@ -178,8 +183,26 @@ PhyTermFilterExpr::Eval(EvalCtx& context, VectorPtr& result) {
 template <typename T>
 bool
 PhyTermFilterExpr::CanSkipSegment() {
+    if (expr_->ValueCount() == 0) {
+        cached_bits_.resize(active_count_, false);
+        cached_bits_inited_ = true;
+        return true;
+    }
     auto skip_index = segment_->GetSkipIndex();
-    T min, max;
+    T min{}, max{};
+    if constexpr (std::is_same_v<T, int64_t>) {
+        if (expr_->UseInt64Values()) {
+            const auto& values = expr_->Int64Values();
+            if (expr_->IsSortedUnique()) {
+                min = values.front();
+                max = values.back();
+            } else {
+                auto bounds = std::minmax_element(values.begin(), values.end());
+                min = *bounds.first;
+                max = *bounds.second;
+            }
+        }
+    }
     for (auto i = 0; i < expr_->vals_.size(); i++) {
         auto val = GetValueFromProto<T>(expr_->vals_[i]);
         max = i == 0 ? val : std::max(val, max);
@@ -216,6 +239,11 @@ PhyTermFilterExpr::InitPkCacheOffset() {
                 return;
             }
             auto dst_ids = id_array->mutable_int_id();
+            if (expr_->UseInt64Values()) {
+                const auto& values = expr_->Int64Values();
+                dst_ids->mutable_data()->Add(values.begin(), values.end());
+                break;
+            }
             for (const auto& id : expr_->vals_) {
                 dst_ids->add_data(GetValueFromProto<int64_t>(id));
             }
@@ -315,16 +343,16 @@ PhyTermFilterExpr::ExecTermArrayVariableInField(EvalCtx& context) {
     auto target_val = arg_val_.GetValue<ValueType>();
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &
-         bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const ArrayView* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const ValueType& target_val) {
+    auto execute_sub_batch = [&processed_cursor,
+                              &bitmap_input]<FilterType filter_type =
+                                                 FilterType::sequential>(
+                                 const ArrayView* data,
+                                 ValidityView valid_data,
+                                 const int32_t* offsets,
+                                 const int size,
+                                 TargetBitmapView res,
+                                 TargetBitmapView valid_res,
+                                 const ValueType& target_val) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
         if (data == nullptr) {
@@ -402,7 +430,15 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
 
     int index = ParseArraySubscript(expr_->column_.nested_path_);
     if (!arg_inited_) {
-        arg_set_ = std::make_shared<SetElement<ValueType>>(expr_->vals_);
+        if constexpr (std::is_same_v<ValueType, int64_t>) {
+            if (expr_->UseInt64Values()) {
+                arg_set_ =
+                    std::make_shared<SetElement<int64_t>>(expr_->Int64Values());
+            }
+        }
+        if (!arg_set_) {
+            arg_set_ = std::make_shared<SetElement<ValueType>>(expr_->vals_);
+        }
         arg_inited_ = true;
     }
 
@@ -422,16 +458,16 @@ PhyTermFilterExpr::ExecTermArrayFieldInVariable(EvalCtx& context) {
     }
     int processed_cursor = 0;
     auto make_sub_batch = [&]<typename ArrayType>() {
-        return [&processed_cursor, &
-                bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const ArrayType* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            int index,
-            const std::shared_ptr<MultiElement>& term_set) {
+        return [&processed_cursor,
+                &bitmap_input]<FilterType filter_type = FilterType::sequential>(
+                   const ArrayType* data,
+                   ValidityView valid_data,
+                   const int32_t* offsets,
+                   const int size,
+                   TargetBitmapView res,
+                   TargetBitmapView valid_res,
+                   int index,
+                   const std::shared_ptr<MultiElement>& term_set) {
             AssertInfo(index >= 0,
                        "array element term predicate requires nested path");
             // If data is nullptr, this chunk was skipped by SkipIndex.
@@ -507,17 +543,17 @@ PhyTermFilterExpr::ExecTermJsonVariableInField(EvalCtx& context) {
     auto pointer = milvus::Json::pointer(expr_->column_.nested_path_);
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &
-         bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const Json* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const std::string& pointer,
-            const ValueType& target_val) {
+    auto execute_sub_batch = [&processed_cursor,
+                              &bitmap_input]<FilterType filter_type =
+                                                 FilterType::sequential>(
+                                 const Json* data,
+                                 ValidityView valid_data,
+                                 const int32_t* offsets,
+                                 const int size,
+                                 TargetBitmapView res,
+                                 TargetBitmapView valid_res,
+                                 const std::string& pointer,
+                                 const ValueType& target_val) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
         if (data == nullptr) {
@@ -803,17 +839,17 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
     }
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &
-         bitmap_input ]<FilterType filter_type = FilterType::sequential>(
-            const Json* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const std::string& pointer,
-            const std::shared_ptr<MultiElement>& terms) {
+    auto execute_sub_batch = [&processed_cursor,
+                              &bitmap_input]<FilterType filter_type =
+                                                 FilterType::sequential>(
+                                 const Json* data,
+                                 ValidityView valid_data,
+                                 const int32_t* offsets,
+                                 const int size,
+                                 TargetBitmapView res,
+                                 TargetBitmapView valid_res,
+                                 const std::string& pointer,
+                                 const std::shared_ptr<MultiElement>& terms) {
         // If data is nullptr, this chunk was skipped by SkipIndex.
         // We only need to update processed_cursor for bitmap_input indexing.
         if (data == nullptr) {
@@ -898,7 +934,7 @@ PhyTermFilterExpr::ExecTermJsonFieldInVariable(EvalCtx& context) {
 template <typename T>
 VectorPtr
 PhyTermFilterExpr::ExecVisitorImpl(EvalCtx& context) {
-    if (expr_->column_.element_level_ && expr_->vals_.empty()) {
+    if (expr_->column_.element_level_ && expr_->ValueCount() == 0) {
         return ExecElementLevelEmptyTerm(context);
     }
     if (exec_path_ == ExprExecPath::ScalarIndex && !has_offset_input_) {
@@ -927,6 +963,41 @@ PhyTermFilterExpr::ExecElementLevelEmptyTerm(EvalCtx& context) {
                                           TargetBitmap(real_batch_size, true));
 }
 
+// Narrow before lookup. Filtering out-of-range probes preserves strict order.
+template <typename T, typename Result = T>
+static std::vector<Result>
+TermValues(const expr::TermFilterExpr& term) {
+    std::vector<Result> vals;
+    vals.reserve(term.ValueCount());
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        for (auto value : term.Int64Values()) {
+            if (!query::out_of_range<T>(value)) {
+                vals.emplace_back(static_cast<T>(value));
+            }
+        }
+    }
+    for (const auto& val : term.vals_) {
+        if constexpr (std::is_same_v<T, double>) {
+            if (val.has_int64_val()) {
+                // Numeric JSON index.
+                vals.emplace_back(static_cast<double>(val.int64_val()));
+                continue;
+            }
+        }
+        bool overflowed = false;
+        auto converted = GetValueFromProtoWithOverflow<T>(val, overflowed);
+        if constexpr (std::is_floating_point_v<T>) {
+            if (std::isnan(converted)) {
+                continue;
+            }
+        }
+        if (!overflowed) {
+            vals.emplace_back(converted);
+        }
+    }
+    return vals;
+}
+
 template <typename T>
 VectorPtr
 PhyTermFilterExpr::ExecVisitorImplForIndex() {
@@ -945,50 +1016,45 @@ PhyTermFilterExpr::ExecVisitorImplForIndex() {
         return res;
     }
 
-    if (!arg_inited_) {
-        std::vector<IndexInnerType> vals;
-        for (auto& val : expr_->vals_) {
-            if constexpr (std::is_same_v<T, double>) {
-                if (val.has_int64_val()) {
-                    // only json field will cast int to double because other fields are casted in proxy
-                    vals.emplace_back(static_cast<double>(val.int64_val()));
-                    continue;
-                }
-            }
-
-            // Generic overflow handling for all types
-            bool overflowed = false;
-            auto converted_val =
-                GetValueFromProtoWithOverflow<T>(val, overflowed);
-            if (!overflowed) {
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(converted_val)) {
-                        continue;
-                    }
-                }
-                vals.emplace_back(converted_val);
+    const auto& values = [&]() -> const std::vector<IndexInnerType>& {
+        if constexpr (std::is_same_v<T, int64_t>) {
+            if (expr_->UseInt64Values()) {
+                return expr_->Int64Values();
             }
         }
-        arg_set_ = std::make_shared<FlatVectorElement<IndexInnerType>>(vals);
-        arg_inited_ = true;
-    }
-    auto execute_sub_batch = [](Index* index_ptr,
-                                const std::vector<IndexInnerType>& vals) {
+        if (!arg_inited_) {
+            auto vals = TermValues<T, IndexInnerType>(*expr_);
+            arg_set_ =
+                std::make_shared<FlatVectorElement<IndexInnerType>>(vals);
+            arg_inited_ = true;
+        }
+        return std::static_pointer_cast<FlatVectorElement<IndexInnerType>>(
+                   arg_set_)
+            ->values_;
+    }();
+    auto execute_sub_batch = [this](Index* index_ptr,
+                                    const std::vector<IndexInnerType>& vals) {
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if (expr_->IsSortedUnique()) {
+                if (auto* sorted =
+                        dynamic_cast<index::ScalarIndexSort<T>*>(index_ptr)) {
+                    return sorted->MembershipSortedUnique(
+                        vals.size(), vals.data(), true);
+                }
+            }
+        }
         TermIndexFunc<T> func;
         return func(index_ptr, vals.size(), vals.data());
     };
-    auto args =
-        std::dynamic_pointer_cast<FlatVectorElement<IndexInnerType>>(arg_set_);
-    if (field_type_ == DataType::JSON && args->values_.empty()) {
+    if (field_type_ == DataType::JSON && values.empty()) {
         MoveCursor();
         return std::make_shared<ColumnVector>(
             TargetBitmap(real_batch_size, false),
             TargetBitmap(real_batch_size, true));
     }
-    const auto* point =
-        args->values_.size() == 1 ? args->values_.data() : nullptr;
-    auto res = ProcessIndexChunksImpl<T>(
-        execute_sub_batch, false, point, args->values_);
+    const auto* point = values.size() == 1 ? values.data() : nullptr;
+    auto res =
+        ProcessIndexChunksImpl<T>(execute_sub_batch, false, point, values);
     AssertInfo(res->size() == real_batch_size,
                "internal error: expr processed rows {} not equal "
                "expect batch size {}",
@@ -1065,19 +1131,11 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     TargetBitmapView valid_res(res_vec->GetValidRawData(), real_batch_size);
 
     if (!arg_inited_) {
-        std::vector<T> vals;
-        for (auto& val : expr_->vals_) {
-            // Integral overflow process
-            bool overflowed = false;
-            auto converted_val =
-                GetValueFromProtoWithOverflow<T>(val, overflowed);
-            if (!overflowed) {
-                if constexpr (std::is_floating_point_v<T>) {
-                    if (std::isnan(converted_val)) {
-                        continue;
-                    }
-                }
-                vals.emplace_back(converted_val);
+        auto vals = TermValues<T>(*expr_);
+        // SimdBatchElement uses binary search for offset input.
+        if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if (expr_->UseInt64Values() && !expr_->IsSortedUnique()) {
+                std::sort(vals.begin(), vals.end());
             }
         }
 
@@ -1149,16 +1207,18 @@ PhyTermFilterExpr::ExecVisitorImplForData(EvalCtx& context) {
     const auto str_set_elem = cached_str_set_elem_;
 
     int processed_cursor = 0;
-    auto execute_sub_batch =
-        [&processed_cursor, &bitmap_input, &simd_filter_fn,
-         str_set_elem ]<FilterType filter_type = FilterType::sequential>(
-            const T* data,
-            ValidityView valid_data,
-            const int32_t* offsets,
-            const int size,
-            TargetBitmapView res,
-            TargetBitmapView valid_res,
-            const std::shared_ptr<MultiElement>& vals) {
+    auto execute_sub_batch = [&processed_cursor,
+                              &bitmap_input,
+                              &simd_filter_fn,
+                              str_set_elem]<FilterType filter_type =
+                                                FilterType::sequential>(
+                                 const T* data,
+                                 ValidityView valid_data,
+                                 const int32_t* offsets,
+                                 const int size,
+                                 TargetBitmapView res,
+                                 TargetBitmapView valid_res,
+                                 const std::shared_ptr<MultiElement>& vals) {
         if (data == nullptr) {
             processed_cursor += size;
             return;
@@ -1394,17 +1454,7 @@ void
 PhyTermFilterExpr::PrefetchRawData() {
     auto skip_index = segment_->GetSkipIndex();
 
-    std::vector<T> elements;
-    elements.reserve(expr_->vals_.size());
-    for (const auto& val : expr_->vals_) {
-        auto e = GetValueWithCastNumber<T>(val);
-        if constexpr (std::is_floating_point_v<T>) {
-            if (std::isnan(e)) {
-                continue;
-            }
-        }
-        elements.push_back(e);
-    }
+    auto elements = TermValues<T>(*expr_);
 
     std::vector<int64_t> chunks_may_hit;
     for (size_t i = RawDataPrefetchStartChunk(); i < num_data_chunk_; ++i) {

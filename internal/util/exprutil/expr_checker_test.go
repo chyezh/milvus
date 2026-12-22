@@ -17,6 +17,25 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestPackedTermKeys(t *testing.T) {
+	term := &planpb.TermExpr{ColumnInfo: &planpb.ColumnInfo{DataType: schemapb.DataType_Int64, IsPartitionKey: true, IsClusteringKey: true}, Int64Values: []int64{1, 3}}
+	for _, key := range []KeyType{PartitionKey, ClusteringKey} {
+		vals, ok := ParsePartitionKeysFromTermExpr(term, key)
+		require.True(t, ok)
+		require.Len(t, vals, 2)
+		require.Equal(t, int64(3), vals[1].GetInt64Val())
+	}
+	_, err := validatePartitionKeyIsolationFromTermExpr(term)
+	require.Error(t, err)
+	term.Int64Values = []int64{2, 2}
+	_, err = validatePartitionKeyIsolationFromTermExpr(term)
+	require.NoError(t, err)
+	term.Values = planpb.Int64Literals([]int64{7})
+	require.Equal(t, 1, term.ValueCount())
+	require.Nil(t, term.PackedValues())
+	require.Equal(t, int64(7), term.GenericValues()[0].GetInt64Val())
+}
+
 func mkColumnInfo(isPK bool) *planpb.ColumnInfo {
 	return &planpb.ColumnInfo{IsPrimaryKey: isPK, DataType: schemapb.DataType_Int64}
 }

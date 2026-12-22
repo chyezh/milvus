@@ -2716,6 +2716,7 @@ type proxyConfig struct {
 	// Alias  string
 	SoPath ParamItem `refreshable:"false"`
 
+	EnablePackedTermExpr        ParamItem `refreshable:"true"`
 	ExprParseCacheEnabled       ParamItem `refreshable:"false"`
 	ExprParseCacheMaxEntries    ParamItem `refreshable:"false"`
 	ExprParseCacheMaxBytes      ParamItem `refreshable:"false"`
@@ -2810,6 +2811,15 @@ func positiveProxyLimitFormatter(defaultValue string) func(string) string {
 }
 
 func (p *proxyConfig) init(base *BaseTable) {
+	p.EnablePackedTermExpr = ParamItem{
+		Key:          "proxy.enablePackedTermExpr",
+		Version:      "3.0.9",
+		DefaultValue: "false",
+		Doc:          "Send integer IN lists as packed int64 values. Enable only after all QueryNodes support this format. Disable before downgrading QueryNodes.",
+		Export:       true,
+	}
+	p.EnablePackedTermExpr.Init(base.mgr)
+
 	p.ExprParseCacheEnabled = ParamItem{
 		Key:          "proxy.exprParseCache.enabled",
 		Version:      "3.0.6",

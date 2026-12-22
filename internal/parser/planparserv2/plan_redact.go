@@ -52,14 +52,14 @@ func redactTemplateValues(root *planpb.Expr) func() {
 		}
 		restores = append(restores, func() { *slot = saved })
 	}
-	elideList := func(name string, slot *[]*planpb.GenericValue) {
-		if name == "" || len(*slot) == 0 {
+	elideList := func(name string, slot *[]*planpb.GenericValue, count int) {
+		if name == "" || count == 0 {
 			return
 		}
 		saved := *slot
 		*slot = []*planpb.GenericValue{{
 			Val: &planpb.GenericValue_StringVal{
-				StringVal: fmt.Sprintf("<template %s elided, %d values>", name, len(saved)),
+				StringVal: fmt.Sprintf("<template %s elided, %d values>", name, count),
 			},
 		}}
 		restores = append(restores, func() { *slot = saved })
@@ -75,9 +75,15 @@ func redactTemplateValues(root *planpb.Expr) func() {
 			elide(e.BinaryRangeExpr.GetLowerTemplateVariableName(), &e.BinaryRangeExpr.LowerValue)
 			elide(e.BinaryRangeExpr.GetUpperTemplateVariableName(), &e.BinaryRangeExpr.UpperValue)
 		case *planpb.Expr_TermExpr:
-			elideList(e.TermExpr.GetTemplateVariableName(), &e.TermExpr.Values)
+			term := e.TermExpr
+			if term.GetTemplateVariableName() != "" {
+				packed := term.Int64Values
+				term.Int64Values = nil
+				restores = append(restores, func() { term.Int64Values = packed })
+				elideList(term.TemplateVariableName, &term.Values, len(term.Values)+len(packed))
+			}
 		case *planpb.Expr_JsonContainsExpr:
-			elideList(e.JsonContainsExpr.GetTemplateVariableName(), &e.JsonContainsExpr.Elements)
+			elideList(e.JsonContainsExpr.GetTemplateVariableName(), &e.JsonContainsExpr.Elements, len(e.JsonContainsExpr.Elements))
 		case *planpb.Expr_BinaryArithOpEvalRangeExpr:
 			elide(e.BinaryArithOpEvalRangeExpr.GetOperandTemplateVariableName(),
 				&e.BinaryArithOpEvalRangeExpr.RightOperand)

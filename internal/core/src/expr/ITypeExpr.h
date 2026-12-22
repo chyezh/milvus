@@ -18,6 +18,8 @@
 
 #include <fmt/core.h>
 #include <memory>
+#include <functional>
+#include <google/protobuf/io/coded_stream.h>
 #include <mutex>
 #include <algorithm>
 #include "common/ExprCacheSignature.h"
@@ -105,11 +107,29 @@ struct ExprInfo {
     // for example, if we have scalar field `color` with field id `111` and it has three categories: red, green, blue
     // expression `color == "red"`, yields `111 -> (red)`
     // expression `color == "red" && color == "green"`, yields `111 -> (red, green)`
-    std::unordered_map<int64_t,
-                       std::unordered_set<proto::plan::GenericValue,
-                                          GenericValueHasher,
-                                          GenericValueEqual>>
-        field_id_to_values;
+    // Count packed terms and ordinary integer predicates in the same set.
+    struct Categories {
+        std::unordered_set<int64_t> integers;
+        std::unordered_set<proto::plan::GenericValue,
+                           GenericValueHasher,
+                           GenericValueEqual>
+            others;
+
+        void
+        insert(const proto::plan::GenericValue& value) {
+            if (value.has_int64_val()) {
+                integers.insert(value.int64_val());
+            } else {
+                others.insert(value);
+            }
+        }
+
+        size_t
+        size() const {
+            return integers.size() + others.size();
+        }
+    };
+    std::unordered_map<int64_t, Categories> field_id_to_values;
     // whether the search exression has AND (&&) logical operator only
     bool is_pure_and = true;
     // whether the search expression has NOT (!) logical unary operator
@@ -507,7 +527,7 @@ class UnaryRangeFilterExpr : public ITypeFilterExpr {
             // we add a dummy value to indicate multiple values
             // this double insertion is intentional and the default GenericValue
             // will be considered as equal in the unordered_set
-            info.field_id_to_values[column_.field_id_.get()].emplace();
+            info.field_id_to_values[column_.field_id_.get()].others.emplace();
         }
     }
 
@@ -598,10 +618,53 @@ class TermFilterExpr : public ITypeFilterExpr {
           is_in_field_(is_in_field) {
     }
 
+    explicit TermFilterExpr(const ColumnInfo& column,
+                            std::vector<int64_t> int64_vals,
+                            bool is_in_field = false,
+                            bool is_sorted_unique = false)
+        : column_(column),
+          is_in_field_(is_in_field),
+          int64_vals_(std::move(int64_vals)),
+          use_int64_vals_(true),
+          is_sorted_unique_(is_sorted_unique &&
+                            std::adjacent_find(int64_vals_.begin(),
+                                               int64_vals_.end(),
+                                               std::greater_equal<int64_t>{}) ==
+                                int64_vals_.end()) {
+        const auto type =
+            column.data_type_ == DataType::ARRAY &&
+                    (column.element_level_ || !column.nested_path_.empty())
+                ? column.element_type_
+                : column.data_type_;
+        AssertInfo(
+            !is_in_field && IsIntegerDataType(type) && type != DataType::BOOL,
+            "packed term requires an integer IN target");
+    }
+
+    bool
+    UseInt64Values() const {
+        return use_int64_vals_;
+    }
+    const std::vector<int64_t>&
+    Int64Values() const {
+        return int64_vals_;
+    }
+    bool
+    IsSortedUnique() const {
+        return is_sorted_unique_;
+    }
+    size_t
+    ValueCount() const {
+        return use_int64_vals_ ? int64_vals_.size() : vals_.size();
+    }
+
     std::string
     ToString() const override {
         std::string values;
 
+        for (auto val : int64_vals_) {
+            values += fmt::format("int64_val: {}, ", val);
+        }
         for (const auto& val : vals_) {
             values += val.ShortDebugString() + ", ";
         }
@@ -619,7 +682,18 @@ class TermFilterExpr : public ITypeFilterExpr {
         // Serialize each typed value separately, then sort/dedupe only the
         // signature input. Evaluation retains its original value ordering.
         std::vector<std::string> values;
-        values.reserve(vals_.size());
+        values.reserve(ValueCount());
+        // Match GenericValue's int64 oneof wire bytes, including zero and
+        // sign-extended negatives. Wire order differs from numeric order.
+        for (auto value : int64_vals_) {
+            static_assert(proto::plan::GenericValue::kInt64ValFieldNumber == 2);
+            uint8_t buffer[11] = {0x10};
+            auto end =
+                google::protobuf::io::CodedOutputStream::WriteVarint64ToArray(
+                    static_cast<uint64_t>(value), buffer + 1);
+            values.emplace_back(reinterpret_cast<const char*>(buffer),
+                                end - buffer);
+        }
         for (const auto& value : vals_) {
             values.push_back(value.SerializeAsString());
         }
@@ -638,8 +712,11 @@ class TermFilterExpr : public ITypeFilterExpr {
     void
     GatherInfo(ExprInfo& info) const override {
         if (IsMaterializedViewSupported(column_.data_type_)) {
-            info.field_id_to_values[column_.field_id_.get()].insert(
-                vals_.begin(), vals_.end());
+            auto& categories = info.field_id_to_values[column_.field_id_.get()];
+            categories.integers.insert(int64_vals_.begin(), int64_vals_.end());
+            for (const auto& value : vals_) {
+                categories.insert(value);
+            }
         }
     }
 
@@ -647,6 +724,11 @@ class TermFilterExpr : public ITypeFilterExpr {
     const ColumnInfo column_;
     const std::vector<proto::plan::GenericValue> vals_;
     const bool is_in_field_;
+
+ private:
+    const std::vector<int64_t> int64_vals_;
+    const bool use_int64_vals_ = false;
+    const bool is_sorted_unique_ = false;
 };
 
 class LogicalBinaryExpr : public ITypeFilterExpr {
@@ -918,7 +1000,7 @@ class GISFunctionFilterExpr : public ITypeFilterExpr {
         : column_(cloumn),
           op_(op),
           geometry_wkt_(geometry_wkt),
-          distance_(distance){};
+          distance_(distance) {};
     std::string
     ToString() const override {
         if (op_ == proto::plan::GISFunctionFilterExpr_GISOp_DWithin) {

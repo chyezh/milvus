@@ -34,6 +34,14 @@ import (
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
+func TestPackedTermDelete(t *testing.T) {
+	term := &planpb.TermExpr{ColumnInfo: &planpb.ColumnInfo{DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, Int64Values: []int64{-8, 9}}
+	keys, count, err := getPrimaryKeysFromTermExpr(nil, &planpb.Expr_TermExpr{TermExpr: term})
+	require.NoError(t, err)
+	require.Equal(t, int64(2), count)
+	require.Equal(t, term.Int64Values, keys.GetIntId().GetData())
+}
+
 func Test_getPrimaryKeysFromPlan(t *testing.T) {
 	collSchema := &schemapb.CollectionSchema{
 		Name:        "test_delete",

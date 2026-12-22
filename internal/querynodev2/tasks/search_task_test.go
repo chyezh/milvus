@@ -74,6 +74,11 @@ func TestTakeForOutputRequestDecision(t *testing.T) {
 		assert.Equal(t, int64(3), retrieveTakeForOutputResultCount(req, plan))
 		req.Limit = 2
 		assert.Equal(t, int64(2), retrieveTakeForOutputResultCount(req, plan))
+		term := plan.GetQuery().GetPredicates().GetTermExpr()
+		term.Values = nil
+		term.Int64Values = []int64{-1, 2, 4}
+		assert.Equal(t, int64(2), retrieveTakeForOutputResultCount(req, plan))
+		assert.Equal(t, int64(3), retrieveTakeForOutputResultCount(nil, plan))
 	})
 
 	t.Run("retrieve limit and unknown", func(t *testing.T) {

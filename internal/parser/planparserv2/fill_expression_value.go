@@ -296,7 +296,7 @@ func fillExpressionValue(
 
 	switch e := expr.GetExpr().(type) {
 	case *planpb.Expr_TermExpr:
-		return FillTermExpressionValue(e.TermExpr, templateValues)
+		return fillTermExpressionValue(e.TermExpr, templateValues)
 	case *planpb.Expr_UnaryExpr:
 		return fillExpressionValue(e.UnaryExpr.GetChild(), templateValues, ctx)
 	case *planpb.Expr_BinaryExpr:
@@ -371,6 +371,16 @@ func hasBoolValue(expr *planpb.Expr, target bool) bool {
 }
 
 func FillTermExpressionValue(expr *planpb.TermExpr, templateValues map[string]*planpb.GenericValue) error {
+	if err := fillTermExpressionValue(expr, templateValues); err != nil {
+		return err
+	}
+	if paramtable.Get().ProxyCfg.EnablePackedTermExpr.GetAsBool() {
+		packTerm(expr)
+	}
+	return nil
+}
+
+func fillTermExpressionValue(expr *planpb.TermExpr, templateValues map[string]*planpb.GenericValue) error {
 	value, ok := templateValues[expr.GetTemplateVariableName()]
 	if !ok && expr.GetValues() == nil {
 		return merr.WrapErrQueryPlanMsg("the value of expression template variable name {%s} is not found", expr.GetTemplateVariableName())
@@ -397,6 +407,8 @@ func FillTermExpressionValue(expr *planpb.TermExpr, templateValues map[string]*p
 		values[i] = castedValue
 	}
 	expr.Values = values
+	expr.Int64Values = nil
+	expr.IsSortedUnique = false
 
 	return nil
 }

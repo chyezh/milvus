@@ -39,6 +39,9 @@
 #include "common/protobuf_utils.h"
 #include "exec/expression/EvalCtx.h"
 #include "gtest/gtest.h"
+#include "index/ScalarIndexSort.h"
+#include "query/PlanProto.h"
+#include "segcore/ChunkedSegmentSealedImpl.h"
 #include "knowhere/comp/index_param.h"
 #include "plan/PlanNode.h"
 #include "query/ExecPlanNodeVisitor.h"
@@ -54,6 +57,147 @@
 #include "test_utils/storage_test_utils.h"
 
 EXPR_TEST_INSTANTIATE();
+
+TEST(PackedTermTest, ParseAndCanonicalSignature) {
+    auto schema = std::make_shared<Schema>();
+    auto id = schema->AddDebugField("id", DataType::INT64);
+    schema->set_primary_field_id(id);
+    query::ProtoParser parser(schema);
+    proto::plan::Expr wire;
+    auto* term = wire.mutable_term_expr();
+    term->mutable_column_info()->set_field_id(id.get());
+    term->mutable_column_info()->set_data_type(proto::schema::DataType::Int64);
+    auto parse = [&] {
+        proto::plan::Expr decoded;
+        EXPECT_TRUE(decoded.ParseFromString(wire.SerializeAsString()));
+        return std::dynamic_pointer_cast<const expr::TermFilterExpr>(
+            parser.ParseExprs(decoded));
+    };
+    EXPECT_FALSE(parse()->UseInt64Values());
+    const std::vector<int64_t> ints{INT64_MIN, -1, 0, 127, 128, 256, INT64_MAX};
+    term->mutable_int64_values()->Add(ints.begin(), ints.end());
+    term->set_is_sorted_unique(true);
+    auto packed = parse();
+    ASSERT_TRUE(packed->UseInt64Values());
+    EXPECT_TRUE(packed->IsSortedUnique());
+    EXPECT_TRUE(packed->vals_.empty());
+    EXPECT_EQ(packed->Int64Values(), ints);
+    EXPECT_EQ(packed->ValueCount(), ints.size());
+    EXPECT_NE(packed->ToString().find("int64_val: -1"), std::string::npos);
+    term->set_is_sorted_unique(false);
+    EXPECT_FALSE(parse()->IsSortedUnique());
+    term->set_is_sorted_unique(true);
+    term->add_int64_values(INT64_MAX);
+    EXPECT_FALSE(parse()->IsSortedUnique());
+    term->add_int64_values(-1);
+    EXPECT_FALSE(parse()->IsSortedUnique());
+    term->add_values()->set_int64_val(0);
+    auto mixed = parse();
+    EXPECT_FALSE(mixed->UseInt64Values());
+    EXPECT_EQ(mixed->ValueCount(), 1);
+    term->clear_int64_values();
+    for (auto it = ints.rbegin(); it != ints.rend(); ++it) {
+        term->add_values()->set_int64_val(*it);
+    }
+    auto legacy = parse();
+    EXPECT_EQ(legacy->BuildCacheSignature(), packed->BuildCacheSignature());
+    expr::ExprInfo info;
+    legacy->GatherInfo(info);
+    packed->GatherInfo(info);
+    EXPECT_EQ(info.field_id_to_values.at(id.get()).size(), ints.size());
+}
+
+namespace {
+template <typename T>
+void
+CheckPackedMembership(DataType type) {
+    auto schema = std::make_shared<Schema>();
+    auto id = schema->AddDebugField("id", DataType::INT64);
+    auto field = schema->AddDebugField("value", type);
+    schema->set_primary_field_id(id);
+    constexpr int n = 1024;
+    auto data = DataGen(schema, n);
+    std::vector<T> rows(n);
+    for (int i = 0; i < n; ++i) {
+        rows[i] = static_cast<T>(i % 31 - 15);
+    }
+    for (auto& fd : *data.raw_->mutable_fields_data()) {
+        if (fd.field_id() != field.get())
+            continue;
+        auto* scalar = fd.mutable_scalars();
+        if constexpr (std::is_same_v<T, int64_t>) {
+            auto* out = scalar->mutable_long_data()->mutable_data();
+            out->Clear();
+            out->Add(rows.begin(), rows.end());
+        } else {
+            auto* out = scalar->mutable_int_data()->mutable_data();
+            out->Clear();
+            for (auto row : rows) out->Add(row);
+        }
+    }
+    auto seg = CreateSealedSegment(schema);
+    LoadGeneratedDataIntoSegment(data, seg.get());
+    auto check = [&](FieldId fid,
+                     DataType dt,
+                     const auto& column,
+                     const std::vector<int64_t>& probes) {
+        auto term = std::make_shared<expr::TermFilterExpr>(
+            expr::ColumnInfo(fid, dt), probes, false, true);
+        std::unordered_set<int64_t> expected(probes.begin(), probes.end());
+        for (bool negate : {false, true}) {
+            expr::TypedExprPtr filter = term;
+            if (negate) {
+                filter = std::make_shared<expr::LogicalUnaryExpr>(
+                    expr::LogicalUnaryExpr::OpType::LogicalNot, term);
+            }
+            auto node = std::make_shared<plan::FilterBitsNode>(
+                DEFAULT_PLANNODE_ID, filter);
+            auto result = ExecuteQueryExpr(node, seg.get(), n, MAX_TIMESTAMP);
+            ASSERT_EQ(result.size(), n);
+            for (int i = 0; i < n; ++i) {
+                ASSERT_EQ(bool(result[i]),
+                          (expected.count(column[i]) != 0) != negate)
+                    << i;
+            }
+        }
+    };
+    const auto pk = data.get_col<int64_t>(id);
+    check(id, DataType::INT64, pk, {pk[0], pk[25], pk[n - 1]});
+    check(id, DataType::INT64, pk, {INT64_MIN, INT64_MIN + 1});
+    check(id, DataType::INT64, pk, {pk[25], pk[0], pk[0]});
+    auto exercise = [&] {
+        check(field, type, rows, {7, -3, 7, 1});
+        check(field, type, rows, {INT64_MIN, INT64_MAX});
+        for (int count : {500, 1500, 5000}) {
+            std::vector<int64_t> probes;
+            for (int i = 0; i < count; ++i) probes.push_back(2 * i - count);
+            check(field, type, rows, probes);
+        }
+    };
+    exercise();
+    auto built = milvus::index::CreateScalarIndexSort<T>();
+    built->Build(n, rows.data());
+    auto loaded = milvus::index::CreateScalarIndexSort<T>();
+    Config config;
+    config[milvus::index::ENABLE_MMAP] = false;
+    loaded->Load(built->Serialize({}), config);
+    ASSERT_EQ(loaded->begin(), nullptr);
+    segcore::LoadIndexInfo info;
+    info.field_id = field.get();
+    info.field_type = type;
+    info.index_params = GenIndexParams(loaded.get());
+    info.cache_index = CreateTestCacheIndex("packed_term", std::move(loaded));
+    seg->LoadIndex(info);
+    exercise();
+}
+}  // namespace
+
+TEST(PackedTermTest, RawCompactIndexAndPrimaryKey) {
+    CheckPackedMembership<int8_t>(DataType::INT8);
+    CheckPackedMembership<int16_t>(DataType::INT16);
+    CheckPackedMembership<int32_t>(DataType::INT32);
+    CheckPackedMembership<int64_t>(DataType::INT64);
+}
 
 TEST_P(ExprTest, TestTermJson) {
     struct Testcase {

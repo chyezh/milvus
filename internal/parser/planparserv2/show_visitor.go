@@ -77,9 +77,12 @@ func (v *ShowExprVisitor) VisitTermExpr(expr *planpb.TermExpr) interface{} {
 	js := make(map[string]interface{})
 	js["expr_type"] = "term"
 	js["column_info"] = extractColumnInfo(expr.ColumnInfo)
-	terms := make([]interface{}, 0, len(expr.Values))
+	terms := make([]interface{}, 0, expr.ValueCount())
 	for _, v := range expr.Values {
 		terms = append(terms, extractGenericValue(v))
+	}
+	for _, v := range expr.PackedValues() {
+		terms = append(terms, v)
 	}
 	js["terms"] = terms
 	return js

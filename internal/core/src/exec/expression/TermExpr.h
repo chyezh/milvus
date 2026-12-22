@@ -63,7 +63,8 @@ class PhyTermFilterExpr : public SegmentExpr {
                       segment,
                       expr->column_.field_id_,
                       expr->column_.nested_path_,
-                      expr->vals_.size() == 0
+                      expr->UseInt64Values() ? DataType::INT64
+                      : expr->vals_.empty()
                           ? DataType::NONE
                           : FromValCase(expr->vals_[0].val_case()),
                       active_count,

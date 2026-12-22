@@ -2028,3 +2028,16 @@ func TestSnapshotCopyConcurrency(t *testing.T) {
 		})
 	}
 }
+
+func TestPackedTermConfig(t *testing.T) {
+	params := &ComponentParam{}
+	params.Init(NewBaseTable(SkipRemote(true), SkipEnv(true)))
+	item := &params.ProxyCfg.EnablePackedTermExpr
+	require.Equal(t, "proxy.enablePackedTermExpr", item.Key)
+	require.True(t, item.Export)
+	require.False(t, item.GetAsBool())
+	require.NoError(t, params.Save(item.Key, "true"))
+	require.True(t, item.GetAsBool())
+	require.NoError(t, params.Reset(item.Key))
+	require.False(t, item.GetAsBool())
+}

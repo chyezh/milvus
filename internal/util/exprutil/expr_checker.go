@@ -81,9 +81,9 @@ func ParsePartitionKeysFromUnaryExpr(expr *planpb.UnaryExpr, keyType KeyType) ([
 // it checks if the term expression is a partition key or clustering key.
 func ParsePartitionKeysFromTermExpr(expr *planpb.TermExpr, keyType KeyType) ([]*planpb.GenericValue, bool) {
 	if keyType == PartitionKey && expr.GetColumnInfo().GetIsPartitionKey() {
-		return expr.GetValues(), true
+		return expr.GenericValues(), true
 	} else if keyType == ClusteringKey && expr.GetColumnInfo().GetIsClusteringKey() {
-		return expr.GetValues(), true
+		return expr.GenericValues(), true
 	}
 	return nil, false
 }
@@ -427,7 +427,7 @@ func validatePartitionKeyIsolationFromUnaryExpr(expr *planpb.UnaryExpr) (bool, e
 
 func validatePartitionKeyIsolationFromTermExpr(expr *planpb.TermExpr) (bool, error) {
 	if expr.GetColumnInfo().GetIsPartitionKey() {
-		if !expr.GetIsInField() && hasSingleUniquePartitionKeyValue(expr.GetValues()) {
+		if !expr.GetIsInField() && hasSingleUniquePartitionKeyValue(expr.GenericValues()) {
 			return true, nil
 		}
 		// e.g. partition_key_field in [1, 2, 3]

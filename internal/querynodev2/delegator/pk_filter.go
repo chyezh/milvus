@@ -205,6 +205,16 @@ func buildPKFilterTermExpr(expr *planpb.TermExpr) PKFilterExpr {
 	}
 	values := expr.GetValues()
 	if len(values) == 0 {
+		if len(expr.GetInt64Values()) != 0 {
+			if expr.GetColumnInfo().GetDataType() != schemapb.DataType_Int64 {
+				return &pkFilterUnsupportedExpr{}
+			}
+			converted := make([]storage.PrimaryKey, len(expr.Int64Values))
+			for i, v := range expr.Int64Values {
+				converted[i] = storage.NewInt64PrimaryKey(v)
+			}
+			return &pkFilterTermExpr{values: converted}
+		}
 		return &pkFilterTermExpr{}
 	}
 	converted := make([]storage.PrimaryKey, 0, len(values))

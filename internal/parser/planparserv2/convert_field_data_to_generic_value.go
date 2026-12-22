@@ -40,14 +40,7 @@ func convertArrayValue(templateName string, templateValue *schemapb.TemplateArra
 		elementType = schemapb.DataType_Bool
 	case *schemapb.TemplateArrayValue_LongData:
 		elements := templateValue.GetLongData().GetData()
-		arrayValues = make([]*planpb.GenericValue, len(elements))
-		for i, element := range elements {
-			arrayValues[i] = &planpb.GenericValue{
-				Val: &planpb.GenericValue_Int64Val{
-					Int64Val: element,
-				},
-			}
-		}
+		arrayValues = planpb.Int64Literals(elements)
 		elementType = schemapb.DataType_Int64
 	case *schemapb.TemplateArrayValue_DoubleData:
 		elements := templateValue.GetDoubleData().GetData()

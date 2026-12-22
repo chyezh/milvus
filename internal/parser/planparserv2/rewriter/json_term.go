@@ -52,6 +52,13 @@ func normalizeTermExprs(expr *planpb.Expr) *planpb.Expr {
 }
 
 func normalizeTermExpr(original *planpb.Expr, term *planpb.TermExpr) *planpb.Expr {
+	// All downstream rules use the same typed representation, including
+	// intersections, exclusions, singleton folding and element comparisons.
+	if len(term.GetInt64Values()) != 0 {
+		term.Values = term.GenericValues()
+		term.Int64Values = nil
+		term.IsSortedUnique = false
+	}
 	if term == nil || term.GetColumnInfo() == nil || term.GetIsInField() || len(term.GetValues()) == 0 {
 		return original
 	}

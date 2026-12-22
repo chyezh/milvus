@@ -3,6 +3,7 @@ package planparserv2
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -228,12 +229,82 @@ func validateElementFilterPlacement(expr *planpb.Expr) error {
 	return nil
 }
 
+func integerTerm(term *planpb.TermExpr) bool {
+	col := term.GetColumnInfo()
+	dt := col.GetDataType()
+	if dt == schemapb.DataType_Array && (len(col.GetNestedPath()) != 0 || col.GetIsElementLevel()) {
+		dt = col.GetElementType()
+	}
+	return !term.GetIsInField() && typeutil.IsIntegerType(dt)
+}
+
+func sortedTermInts(input []int64) []int64 {
+	values := slices.Clone(input)
+	slices.Sort(values)
+	return slices.Compact(values)
+}
+
+func packTerm(term *planpb.TermExpr) {
+	if len(term.GetValues()) == 0 || !integerTerm(term) {
+		return
+	}
+	values := make([]int64, len(term.Values))
+	for i, v := range term.Values {
+		if _, ok := v.GetVal().(*planpb.GenericValue_Int64Val); !ok {
+			return
+		}
+		values[i] = v.GetInt64Val()
+	}
+	// castValue accepts int64 literals for every integer width. Preserve them
+	// until segcore filters out-of-range probes, including all-overflow lists.
+	if !slices.IsSorted(values) {
+		slices.Sort(values)
+	}
+	term.Int64Values = slices.Compact(values)
+	term.IsSortedUnique = true
+	term.Values = nil
+}
+
+// A standalone integer IN or NOT IN needs only sorting and deduplication.
+// Keep singleton rewrites, extra parameter validation and compound expressions
+// on the normal path. Never reorder a caller-owned template slice.
+func fillPackedTermTemplate(expr *planpb.Expr, params map[string]*schemapb.TemplateValue) bool {
+	if !expr.GetIsTemplate() || len(params) != 1 {
+		return false
+	}
+	leaf := expr
+	if unary := expr.GetUnaryExpr(); unary != nil && unary.GetOp() == planpb.UnaryExpr_Not {
+		leaf = unary.GetChild()
+	}
+	term := leaf.GetTermExpr()
+	if !integerTerm(term) {
+		return false
+	}
+	ints := params[term.GetTemplateVariableName()].GetArrayVal().GetLongData().GetData()
+	if len(ints) == 0 {
+		return false
+	}
+	values := sortedTermInts(ints)
+	if len(values) == 1 {
+		return false
+	}
+	term.Int64Values = values
+	term.IsSortedUnique = true
+	leaf.IsTemplate = false
+	expr.IsTemplate = false
+	return true
+}
+
 func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateValues map[string]*schemapb.TemplateValue, visitorArgs *ParserVisitorArgs) (*planpb.Expr, error) {
 	expr, err := parseExprTemplateInner(schema, exprStr, visitorArgs)
 	if err != nil {
 		return nil, err
 	}
 
+	packed := paramtable.Get().ProxyCfg.EnablePackedTermExpr.GetAsBool()
+	if packed && fillPackedTermTemplate(expr, exprTemplateValues) {
+		return expr, nil
+	}
 	valueMap, err := UnmarshalExpressionValues(exprTemplateValues)
 	if err != nil {
 		return nil, err
@@ -253,6 +324,15 @@ func parseExprInner(schema *typeutil.SchemaHelper, exprStr string, exprTemplateV
 	}
 
 	expr = rewriter.RewriteExpr(expr)
+	// Pack after all typed rewrites, including newly synthesized IN lists.
+	if packed {
+		walkExpr(expr, func(node *planpb.Expr) bool {
+			if term := node.GetTermExpr(); term != nil {
+				packTerm(term)
+			}
+			return false
+		})
+	}
 	if err := validateElementFilterPlacement(expr); err != nil {
 		return nil, err
 	}
@@ -585,9 +665,17 @@ func CreateSearchPlan(schema *typeutil.SchemaHelper, exprStr string, vectorField
 
 func CreateRequeryPlan(pkField *schemapb.FieldSchema, ids *schemapb.IDs) *planpb.PlanNode {
 	var values []*planpb.GenericValue
+	var packed []int64
+	var limit int64
 	switch ids.GetIdField().(type) {
 	case *schemapb.IDs_IntId:
-		values = lo.Map(ids.GetIntId().GetData(), func(id int64, _ int) *planpb.GenericValue {
+		ints := ids.GetIntId().GetData()
+		limit = int64(len(ints))
+		if len(ints) > 0 && pkField.GetDataType() == schemapb.DataType_Int64 && paramtable.Get().ProxyCfg.EnablePackedTermExpr.GetAsBool() {
+			packed = sortedTermInts(ints)
+			break
+		}
+		values = lo.Map(ints, func(id int64, _ int) *planpb.GenericValue {
 			return &planpb.GenericValue{
 				Val: &planpb.GenericValue_Int64Val{
 					Int64Val: id,
@@ -595,6 +683,7 @@ func CreateRequeryPlan(pkField *schemapb.FieldSchema, ids *schemapb.IDs) *planpb
 			}
 		})
 	case *schemapb.IDs_StrId:
+		limit = int64(len(ids.GetStrId().GetData()))
 		values = lo.Map(ids.GetStrId().GetData(), func(id string, _ int) *planpb.GenericValue {
 			return &planpb.GenericValue{
 				Val: &planpb.GenericValue_StringVal{
@@ -617,12 +706,14 @@ func CreateRequeryPlan(pkField *schemapb.FieldSchema, ids *schemapb.IDs) *planpb
 								IsAutoID:       pkField.GetAutoID(),
 								IsPartitionKey: pkField.GetIsPartitionKey(),
 							},
-							Values: values,
+							Values:         values,
+							Int64Values:    packed,
+							IsSortedUnique: len(packed) > 0,
 						},
 					},
 				},
 				IsCount: false,
-				Limit:   int64(len(values)),
+				Limit:   limit,
 			},
 		},
 	}

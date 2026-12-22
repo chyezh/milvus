@@ -1,6 +1,8 @@
 package delegator
 
 import (
+	"slices"
+
 	"github.com/bits-and-blooms/bitset"
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
@@ -273,8 +275,13 @@ func ParseTermExpr(exprPb *planpb.TermExpr, parseCtx *ParseContext) (Expr, error
 	if exprPb.GetColumnInfo().GetFieldId() != parseCtx.keyFieldIDToPrune {
 		return nil, nil
 	}
-	scalarVals := make([]storage.ScalarFieldValue, 0)
-	for _, val := range exprPb.GetValues() {
+	// Eval stops at the first probe above a segment's maximum. Disable
+	// pruning for out-of-order packed input, regardless of the wire hint.
+	if !slices.IsSorted(exprPb.PackedValues()) {
+		return nil, nil
+	}
+	scalarVals := make([]storage.ScalarFieldValue, 0, exprPb.ValueCount())
+	for _, val := range exprPb.GenericValues() {
 		innerVal, err := storage.NewScalarFieldValueFromGenericValue(parseCtx.dataType, val)
 		if err == nil {
 			scalarVals = append(scalarVals, innerVal)

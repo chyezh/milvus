@@ -57,7 +57,7 @@ func retrieveTakeForOutputResultCount(req *internalpb.RetrieveRequest, plan *pla
 		if term != nil &&
 			term.GetColumnInfo().GetIsPrimaryKey() &&
 			!term.GetIsInField() {
-			termCount := int64(len(term.GetValues()))
+			termCount := int64(term.ValueCount())
 			if req != nil && req.GetLimit() > 0 {
 				return min(termCount, req.GetLimit())
 			}

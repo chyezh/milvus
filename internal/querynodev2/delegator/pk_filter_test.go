@@ -362,6 +362,26 @@ func TestPKBinaryRangeMatchesTargetBoundaries(t *testing.T) {
 	})
 }
 
+func TestPackedTermPruning(t *testing.T) {
+	term := &planpb.TermExpr{ColumnInfo: &planpb.ColumnInfo{FieldId: 100, DataType: schemapb.DataType_Int64, IsPrimaryKey: true}, Int64Values: []int64{2, 8}}
+	ids, all := CheckPKFilter(buildPKFilterTermExpr(term), []PKFilterTarget{
+		newInt64Target(1, 0, 4, []int64{2}),
+		newInt64Target(2, 5, 9, []int64{6}),
+	})
+	require.False(t, all)
+	require.Equal(t, typeutil.NewSet[int64](1), ids)
+	scalar, err := ParseTermExpr(term, NewParseContext(100, schemapb.DataType_Int64))
+	require.NoError(t, err)
+	require.Equal(t, NewTermExpr([]storage.ScalarFieldValue{storage.NewInt64FieldValue(2), storage.NewInt64FieldValue(8)}), scalar)
+	term.Int64Values = []int64{8, 2}
+	term.IsSortedUnique = true
+	scalar, err = ParseTermExpr(term, NewParseContext(100, schemapb.DataType_Int64))
+	require.NoError(t, err)
+	require.Nil(t, scalar)
+	term.ColumnInfo.DataType = schemapb.DataType_VarChar
+	require.IsType(t, &pkFilterUnsupportedExpr{}, buildPKFilterTermExpr(term))
+}
+
 func TestCheckPKFilterEmptyTermExpr(t *testing.T) {
 	// An IN [] predicate (empty values list) should match no segments.
 	targets := []PKFilterTarget{

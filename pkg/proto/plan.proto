@@ -170,6 +170,9 @@ message TermExpr {
   repeated GenericValue values = 2;
   bool is_in_field = 3;
   string template_variable_name = 4;
+  // Integer IN lists only. Readers prefer values when both are present.
+  repeated int64 int64_values = 5 [packed = true];
+  bool is_sorted_unique = 6;
 }
 
 message JSONContainsExpr {
