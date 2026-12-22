@@ -60,16 +60,7 @@ class ScalarIndexSort : public ScalarIndex<T> {
             storage::FileManagerContext(),
         bool is_nested_index = false);
 
-    ~ScalarIndexSort() {
-        if (is_mmap_ && mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
-            munmap(mmap_data_, mmap_size_);
-            unlink(mmap_filepath_.c_str());
-        }
-        if (mmap_meta_data_ != nullptr && mmap_meta_data_ != MAP_FAILED) {
-            munmap(mmap_meta_data_, mmap_meta_size_);
-            unlink(mmap_meta_filepath_.c_str());
-        }
-    }
+    ~ScalarIndexSort() override;
 
     BinarySet
     Serialize(const Config& config) override;
@@ -106,6 +97,10 @@ class ScalarIndexSort : public ScalarIndex<T> {
 
     const TargetBitmap
     NotIn(size_t n, const T* values) override;
+
+    // The caller guarantees strictly increasing, distinct integral values.
+    TargetBitmap
+    MembershipSortedUnique(size_t n, const T* values, bool match) const;
 
     const TargetBitmap
     IsNull() override;
@@ -150,30 +145,7 @@ class ScalarIndexSort : public ScalarIndex<T> {
     }
 
     void
-    ComputeByteSize() override {
-        ScalarIndex<T>::ComputeByteSize();
-        int64_t total = this->cached_byte_size_;
-
-        // idx_to_offsets
-        if (mmap_meta_data_ != nullptr) {
-            total += mmap_meta_size_;
-        } else {
-            total += idx_to_offsets_.capacity() * sizeof(int32_t);
-        }
-
-        // valid_bitset_: TargetBitmap
-        total += valid_bitset_->size_in_bytes();
-
-        if (is_mmap_) {
-            // mmap mode: add mmap size and filepath
-            total += mmap_size_;
-        } else {
-            // memory mode: add data vector
-            total += data_.capacity() * sizeof(IndexStructure<T>);
-        }
-
-        this->cached_byte_size_ = total;
-    }
+    ComputeByteSize() override;
 
     IndexStatsPtr
     Upload(const Config& config = {}) override;
@@ -200,12 +172,24 @@ class ScalarIndexSort : public ScalarIndex<T> {
 
     // IN (match) or NOT IN (!match) over `values`.
     TargetBitmap
-    Membership(size_t n, const T* values, bool match) const;
+    Membership(size_t n,
+               const T* values,
+               bool match,
+               bool sorted_unique = false) const;
+
+    void
+    FinishLoad();
+
+    size_t
+    Bound(T value, bool upper) const;
+
+    template <bool Match>
+    void
+    SetRows(TargetBitmap& bits, size_t first, size_t last) const;
 
     // Rows holding the entries in [first, last).
     TargetBitmap
-    SelectPositions(const IndexStructure<T>* first,
-                    const IndexStructure<T>* last) const;
+    SelectPositions(size_t first, size_t last) const;
 
  public:
     void
@@ -220,10 +204,13 @@ class ScalarIndexSort : public ScalarIndex<T> {
                 const Config& config) override;
 
  public:
-    // zero-cost data acess api
+    // Contiguous entries are available only before compaction. A compact
+    // index exposes a null pointer pair and retains its logical Size().
     ALWAYS_INLINE const IndexStructure<T>&
     operator[](size_t idx) const {
-        assert(idx < size_);
+        AssertInfo(data_ptr_ != nullptr && idx < size_,
+                   "no contiguous entry at {}",
+                   idx);
         return data_ptr_[idx];
     }
 
@@ -256,7 +243,8 @@ class ScalarIndexSort : public ScalarIndex<T> {
                       milvus::proto::common::LoadPriority priority);
 
     void
-    setup_data_pointers() const {
+    setup_data_pointers() {
+        compact_.reset();
         if (is_mmap_) {
             data_ptr_ = reinterpret_cast<IndexStructure<T>*>(mmap_data_);
             size_ = data_size_ / sizeof(IndexStructure<T>);
@@ -288,6 +276,9 @@ class ScalarIndexSort : public ScalarIndex<T> {
         std::make_shared<TargetBitmap>()};
     ValidityKind validity_kind_{ValidityKind::AllValid};
 
+    struct CompactDictView;
+    std::unique_ptr<CompactDictView> compact_;
+
     // for ram and also used for building index.
     // Note: it should not be used directly for accessing data. Use data_ptr_ instead.
     std::vector<IndexStructure<T>> data_;
@@ -305,9 +296,9 @@ class ScalarIndexSort : public ScalarIndex<T> {
     int64_t mmap_meta_size_ = 0;
     std::string mmap_meta_filepath_;
 
-    mutable const IndexStructure<T>* data_ptr_ = nullptr;
-    mutable const IndexStructure<T>* end_ptr_ = nullptr;
-    mutable size_t size_ = 0;
+    const IndexStructure<T>* data_ptr_ = nullptr;
+    const IndexStructure<T>* end_ptr_ = nullptr;
+    size_t size_ = 0;
 
     std::chrono::time_point<std::chrono::system_clock> index_build_begin_;
 };

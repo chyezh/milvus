@@ -21,6 +21,7 @@
 #include "bitset/bitset.h"
 #include "common/FieldData.h"
 #include "common/FieldMeta.h"
+#include "common/Slice.h"
 #include "common/Tracer.h"
 #include "common/TracerBase.h"
 #include "common/Types.h"
@@ -399,6 +400,179 @@ TYPED_TEST(ScalarIndexSortTypedMembershipTest, LegacyAndPackedReloads) {
             CheckTypedMembership(legacy, rows, valid.get());
         }
     }
+}
+
+template <typename T>
+class CompactSortTest : public testing::Test {};
+using CompactTypes = testing::Types<int8_t, int16_t, int32_t, int64_t>;
+TYPED_TEST_SUITE(CompactSortTest, CompactTypes);
+
+template <typename T>
+void
+CheckIntegerQueries(ScalarIndexSort<T>& index,
+                    const std::vector<T>& rows,
+                    const bool* valid) {
+    ASSERT_EQ(index.Count(), rows.size());
+    ASSERT_EQ(index.Size(), std::count(valid, valid + rows.size(), true));
+    const auto nulls = index.IsNull();
+    const auto present = index.IsNotNull();
+    for (size_t i = 0; i < rows.size(); ++i) {
+        ASSERT_EQ(nulls[i], !valid[i]);
+        ASSERT_EQ(present[i], valid[i]);
+        const auto value = index.Reverse_Lookup(i);
+        T output = 42;
+        ASSERT_EQ(value.has_value(), valid[i]);
+        ASSERT_EQ(index.Reverse_Lookup(i, output), valid[i]);
+        ASSERT_EQ(output, valid[i] ? rows[i] : T(42));
+        if (valid[i]) {
+            ASSERT_EQ(*value, rows[i]);
+        }
+    }
+    EXPECT_ANY_THROW(index.Reverse_Lookup(rows.size()));
+
+    const auto expect = [&](const TargetBitmap& bits, auto predicate) {
+        ASSERT_EQ(bits.size(), rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            ASSERT_EQ(bits[i], valid[i] && predicate(rows[i])) << "row=" << i;
+        }
+    };
+    constexpr auto min = std::numeric_limits<T>::min();
+    constexpr auto max = std::numeric_limits<T>::max();
+    const std::vector<T> pivots{min, -1, 0, 1, 42, max};
+    std::vector<std::vector<T>> queries{{},
+                                        {max, min, 0, -1, 0, max},
+                                        {1, -1, 1, 42},
+                                        {42},
+                                        {0, -1, 1},
+                                        rows,
+                                        std::vector<T>(4096, min)};
+    for (const T v : pivots) {
+        queries.push_back({v});
+        expect(index.Range(v, OpType::LessThan), [=](T x) { return x < v; });
+        expect(index.Range(v, OpType::LessEqual), [=](T x) { return x <= v; });
+        expect(index.Range(v, OpType::GreaterThan), [=](T x) { return x > v; });
+        expect(index.Range(v, OpType::GreaterEqual),
+               [=](T x) { return x >= v; });
+        for (const T hi : pivots) {
+            for (bool left : {false, true}) {
+                for (bool right : {false, true}) {
+                    expect(index.Range(v, left, hi, right), [=](T x) {
+                        return (left ? x >= v : x > v) &&
+                               (right ? x <= hi : x < hi);
+                    });
+                }
+            }
+        }
+    }
+    for (auto& query : queries) {
+        const auto* values = query.empty() ? nullptr : query.data();
+        const std::unordered_set<T> terms(query.begin(), query.end());
+        const auto hit = [&](T x) { return terms.count(x) != 0; };
+        const auto miss = [&](T x) { return !hit(x); };
+        expect(index.In(query.size(), values), hit);
+        expect(index.NotIn(query.size(), values), miss);
+        std::sort(query.begin(), query.end());
+        query.erase(std::unique(query.begin(), query.end()), query.end());
+        expect(index.MembershipSortedUnique(query.size(), query.data(), true),
+               hit);
+        expect(index.MembershipSortedUnique(query.size(), query.data(), false),
+               miss);
+    }
+}
+
+TYPED_TEST(CompactSortTest, CompactReloadAndReserialize) {
+    using T = TypeParam;
+    ScalarSortMembershipLoadFixture fixture("scalar_sort_compact",
+                                            MembershipDataType<T>());
+    // The rare extremes use posting writes. The three common adjacent
+    // keys cover most rows and exercise the row-position scan.
+    std::vector<T> rows(1025);
+    auto valid = std::make_unique<bool[]>(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        rows[i] = static_cast<T>(static_cast<int>(i % 3) - 1);
+        valid[i] = i % 7 != 0;
+    }
+    rows[1] = std::numeric_limits<T>::min();
+    rows[2] = std::numeric_limits<T>::max();
+    ScalarIndexSort<T> built(fixture.ctx);
+    built.Build(rows.size(), rows.data(), valid.get());
+    ASSERT_NE(built.begin(), nullptr);
+    const auto check = [&](ScalarIndexSort<T>& loaded) {
+        ASSERT_FALSE(loaded.Empty());
+        ASSERT_EQ(loaded.begin(), nullptr);
+        ASSERT_EQ(loaded.end(), nullptr);
+        ASSERT_TRUE(loaded.HasRawData());
+        const auto baseline = built.Size() * sizeof(IndexStructure<T>) +
+                              rows.size() * sizeof(int32_t) +
+                              built.IsNotNull().size_in_bytes();
+        EXPECT_LT(loaded.ByteSize(), baseline * 3 / 4);
+        CheckIntegerQueries(loaded, rows, valid.get());
+        auto encoded = loaded.Serialize({});
+        Assemble(encoded);
+        auto data = encoded.GetByName("index_data");
+        ASSERT_NE(data, nullptr);
+        ASSERT_EQ(data->size, built.Size() * sizeof(IndexStructure<T>));
+        // Equal keys may be in any order. Compaction must preserve that order.
+        for (size_t i = 0; i < built.Size(); ++i) {
+            IndexStructure<T> entry;
+            std::memcpy(
+                &entry, data->data.get() + i * sizeof(entry), sizeof(entry));
+            ASSERT_EQ(entry.a_, built[i].a_);
+            ASSERT_EQ(entry.idx_, built[i].idx_);
+        }
+        EXPECT_EQ(loaded.begin(), nullptr);
+    };
+    Config config;
+    config[ENABLE_MMAP] = false;
+    ScalarIndexSort<T> legacy(fixture.ctx);
+    legacy.Load(built.Serialize({}), config);
+    check(legacy);
+    auto encoded = legacy.Serialize({});
+    Assemble(encoded);
+    ScalarIndexSort<T> assembled(fixture.ctx);
+    assembled.LoadWithoutAssemble(encoded, config);
+    check(assembled);
+
+    config[INDEX_FILES] = built.UploadUnified({})->GetIndexFiles();
+    ScalarIndexSort<T> packed(fixture.ctx);
+    packed.LoadUnified(config);
+    check(packed);
+    config[INDEX_FILES] = packed.UploadUnified({})->GetIndexFiles();
+    ScalarIndexSort<T> reloaded(fixture.ctx);
+    reloaded.LoadUnified(config);
+    check(reloaded);
+    config[ENABLE_MMAP] = true;
+    ScalarIndexSort<T> mapped(fixture.ctx);
+    mapped.LoadUnified(config);
+    ASSERT_NE(mapped.begin(), nullptr);
+    CheckIntegerQueries(mapped, rows, valid.get());
+}
+
+TYPED_TEST(CompactSortTest, ThresholdCountsOnlyValidEntries) {
+    using T = TypeParam;
+    Config config;
+    config[ENABLE_MMAP] = false;
+    ScalarIndexSort<T> loaded;
+    const std::vector<T> rows{0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
+    auto valid = std::make_unique<bool[]>(rows.size());
+    for (size_t count : {8, 7, 0}) {
+        std::fill_n(valid.get(), count, true);
+        std::fill(valid.get() + count, valid.get() + rows.size(), false);
+        ScalarIndexSort<T> built;
+        built.Build(rows.size(), rows.data(), valid.get());
+        loaded.Load(built.Serialize({}), config);
+        if (count != 0) {
+            EXPECT_EQ(loaded.begin() == nullptr, count == 8);
+        }
+        CheckIntegerQueries(loaded, rows, valid.get());
+    }
+    const std::vector<T> distinct{-4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7};
+    std::fill_n(valid.get(), distinct.size(), true);
+    ScalarIndexSort<T> built;
+    built.Build(distinct.size(), distinct.data());
+    loaded.Load(built.Serialize({}), config);
+    ASSERT_NE(loaded.begin(), nullptr);
+    CheckIntegerQueries(loaded, distinct, valid.get());
 }
 
 }  // namespace

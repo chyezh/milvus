@@ -180,28 +180,14 @@ AppendSortedRange(SortedRanges& ranges, size_t begin, size_t end) {
     }
 }
 
-// Ranges of entries in [first, last) equal to any of `values`, found with two
-// searches per distinct query instead of a visit per matched entry.
-// Returns false, leaving `ranges` empty, when a floating point query is NaN:
-// NaN is not a strict weak ordering operand, so callers keep the per-entry
-// path for it.
-template <typename Iterator, typename Value>
-bool
-CollectSortedMatchRanges(Iterator first,
-                         Iterator last,
-                         size_t n,
-                         const Value* values,
-                         SortedRanges& ranges) {
-    ranges.clear();
-    if constexpr (std::is_floating_point_v<Value>) {
-        if (std::any_of(
-                values, values + n, [](Value v) { return std::isnan(v); })) {
-            return false;
-        }
-    }
-    std::vector<Value> queries(values, values + n);
-    std::sort(queries.begin(), queries.end());
-    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+// Queries must be strictly increasing. Accept a borrowed span as well as
+// the owned, sorted query buffer prepared by CollectSortedMatchRanges.
+template <typename Iterator, typename Queries>
+void
+CollectOrderedMatchRanges(Iterator first,
+                          Iterator last,
+                          const Queries& queries,
+                          SortedRanges& ranges) {
     // Gallop from the previous match, so close queries cost O(log gap) and
     // not a search of the whole remaining range each.
     const auto gallop = [&](Iterator cursor, auto before) {
@@ -233,6 +219,31 @@ CollectSortedMatchRanges(Iterator first,
                           static_cast<size_t>(hi - first));
         cursor = hi;
     }
+}
+
+// Ranges of entries in [first, last) equal to any of `values`, found with two
+// searches per distinct query instead of a visit per matched entry.
+// Returns false, leaving `ranges` empty, when a floating point query is NaN:
+// NaN is not a strict weak ordering operand, so callers keep the per-entry
+// path for it.
+template <typename Iterator, typename Value>
+bool
+CollectSortedMatchRanges(Iterator first,
+                         Iterator last,
+                         size_t n,
+                         const Value* values,
+                         SortedRanges& ranges) {
+    ranges.clear();
+    if constexpr (std::is_floating_point_v<Value>) {
+        if (std::any_of(
+                values, values + n, [](Value v) { return std::isnan(v); })) {
+            return false;
+        }
+    }
+    std::vector<Value> queries(values, values + n);
+    std::sort(queries.begin(), queries.end());
+    queries.erase(std::unique(queries.begin(), queries.end()), queries.end());
+    CollectOrderedMatchRanges(first, last, queries, ranges);
     return true;
 }
 

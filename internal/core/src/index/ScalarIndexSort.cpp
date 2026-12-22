@@ -19,13 +19,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -41,6 +45,7 @@
 #include "common/Tracer.h"
 #include "common/Types.h"
 #include "fmt/core.h"
+#include "folly/hash/Hash.h"
 #include "glog/logging.h"
 #include "index/ArrayIndexElements.h"
 #include "index/ScalarIndex.h"
@@ -82,6 +87,187 @@ IsScalarArrayField(const storage::FileManagerContext& file_manager_context) {
 }
 
 }  // namespace
+
+// Posting positions are identical to the sorted entry positions, including
+// the original order of equal keys. The row -> position map stays valid.
+template <typename T>
+struct ScalarIndexSort<T>::CompactDictView {
+    using Entry = IndexStructure<T>;
+    static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+    std::vector<T> dict_values_;
+    std::vector<uint32_t> dict_offsets_;
+    std::vector<int32_t> dict_doc_ids_;
+    // Slots hold only dictionary indices. Every possible key is usable.
+    std::vector<uint32_t> slots_;
+
+    size_t
+    Slot(T value) const {
+        const auto mask = slots_.size() - 1;
+        auto slot = folly::hasher<T>()(value) & mask;
+        while (slots_[slot] != kEmpty && dict_values_[slots_[slot]] != value) {
+            slot = (slot + 1) & mask;
+        }
+        return slot;
+    }
+
+    CompactDictView(const std::vector<Entry>& entries, size_t unique) {
+        dict_values_.reserve(unique);
+        dict_offsets_.reserve(unique + 1);
+        dict_doc_ids_.reserve(entries.size());
+        slots_.assign(std::bit_ceil(2 * unique), kEmpty);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& entry = entries[i];
+            if (i == 0 || entry.a_ != entries[i - 1].a_) {
+                slots_[Slot(entry.a_)] = dict_values_.size();
+                dict_values_.push_back(entry.a_);
+                dict_offsets_.push_back(i);
+            }
+            dict_doc_ids_.push_back(entry.idx_);
+        }
+        dict_offsets_.push_back(entries.size());
+    }
+
+    size_t
+    ByteSize() const {
+        return sizeof(*this) + dict_values_.capacity() * sizeof(T) +
+               dict_offsets_.capacity() * sizeof(uint32_t) +
+               dict_doc_ids_.capacity() * sizeof(int32_t) +
+               slots_.capacity() * sizeof(uint32_t);
+    }
+
+    size_t
+    DictIndex(uint32_t pos) const {
+        return std::upper_bound(
+                   dict_offsets_.begin() + 1, dict_offsets_.end(), pos) -
+               dict_offsets_.begin() - 1;
+    }
+
+    // Only reserializing a loaded index needs the on-disk entry layout.
+    std::vector<Entry>
+    Materialize() const {
+        std::vector<Entry> entries(dict_doc_ids_.size());
+        // Both formats persist whole structs, including alignment padding.
+        static_assert(std::is_trivially_copyable_v<Entry>);
+        std::memset(static_cast<void*>(entries.data()),
+                    0,
+                    entries.size() * sizeof(Entry));
+        for (size_t k = 0; k < dict_values_.size(); ++k) {
+            for (auto pos = dict_offsets_[k]; pos < dict_offsets_[k + 1];
+                 ++pos) {
+                entries[pos].a_ = dict_values_[k];
+                entries[pos].idx_ = dict_doc_ids_[pos];
+            }
+        }
+        return entries;
+    }
+
+    void
+    CollectRanges(size_t n,
+                  const T* values,
+                  bool sorted_unique,
+                  detail::SortedRanges& ranges) const {
+        const auto append = [&](uint32_t key) {
+            detail::AppendSortedRange(
+                ranges, dict_offsets_[key], dict_offsets_[key + 1]);
+        };
+        // Bound scratch space by the dictionary for long, repetitive lists.
+        if (!sorted_unique && n > dict_values_.size()) {
+            std::vector<uint8_t> seen(dict_values_.size());
+            for (size_t i = 0; i < n; ++i) {
+                const auto key = slots_[Slot(values[i])];
+                if (key != kEmpty) {
+                    seen[key] = 1;
+                }
+            }
+            for (size_t key = 0; key < seen.size(); ++key) {
+                if (seen[key]) {
+                    append(key);
+                }
+            }
+            return;
+        }
+        std::vector<uint32_t> hits;
+        for (size_t i = 0; i < n; ++i) {
+            const auto key = slots_[Slot(values[i])];
+            if (key == kEmpty) {
+                continue;
+            }
+            if (sorted_unique || n == 1) {
+                append(key);
+            } else {
+                hits.push_back(key);
+            }
+        }
+        if (!hits.empty()) {
+            std::sort(hits.begin(), hits.end());
+            const auto last = std::unique(hits.begin(), hits.end());
+            std::for_each(hits.begin(), last, append);
+        }
+    }
+};
+
+template <typename T>
+void
+ScalarIndexSort<T>::FinishLoad() {
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+        if (!is_mmap_ && size_ >= 4 &&
+            size_ <= std::numeric_limits<uint32_t>::max()) {
+            const size_t limit = size_ / 4;
+            size_t unique = 1;
+            for (size_t i = 1; i < size_ && unique <= limit; ++i) {
+                unique += data_[i].a_ != data_[i - 1].a_;
+            }
+            if (unique <= limit) {
+                compact_ = std::make_unique<CompactDictView>(data_, unique);
+                data_ptr_ = end_ptr_ = nullptr;
+                std::vector<IndexStructure<T>>().swap(data_);
+            }
+        }
+    }
+    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
+    is_built_ = true;
+    ComputeByteSize();
+}
+
+template <typename T>
+ScalarIndexSort<T>::~ScalarIndexSort() {
+    if (is_mmap_ && mmap_data_ != nullptr && mmap_data_ != MAP_FAILED) {
+        munmap(mmap_data_, mmap_size_);
+        unlink(mmap_filepath_.c_str());
+    }
+    if (mmap_meta_data_ != nullptr && mmap_meta_data_ != MAP_FAILED) {
+        munmap(mmap_meta_data_, mmap_meta_size_);
+        unlink(mmap_meta_filepath_.c_str());
+    }
+}
+
+template <typename T>
+void
+ScalarIndexSort<T>::ComputeByteSize() {
+    ScalarIndex<T>::ComputeByteSize();
+    int64_t total = this->cached_byte_size_;
+
+    // idx_to_offsets
+    if (mmap_meta_data_ != nullptr) {
+        total += mmap_meta_size_;
+    } else {
+        total += idx_to_offsets_.capacity() * sizeof(int32_t);
+    }
+
+    // valid_bitset_: TargetBitmap
+    total += valid_bitset_->size_in_bytes();
+
+    if (is_mmap_) {
+        // mmap mode: add mmap size and filepath
+        total += mmap_size_;
+    } else if (compact_) {
+        total += compact_->ByteSize();
+    } else {
+        total += data_.capacity() * sizeof(IndexStructure<T>);
+    }
+
+    this->cached_byte_size_ = total;
+}
 
 template <typename T>
 ScalarIndexSort<T>::ScalarIndexSort(
@@ -240,13 +426,17 @@ BinarySet
 ScalarIndexSort<T>::Serialize(const Config& config) {
     AssertInfo(is_built_, "index has not been built");
 
-    auto index_data_size = data_.size() * sizeof(IndexStructure<T>);
+    const size_t index_data_size = size_ * sizeof(IndexStructure<T>);
     std::shared_ptr<uint8_t[]> index_data(new uint8_t[index_data_size]);
-    milvus::fastmem::FastMemcpy(
-        index_data.get(), data_.data(), index_data_size);
+    if (index_data_size != 0) {
+        milvus::fastmem::FastMemcpy(
+            index_data.get(),
+            compact_ ? compact_->Materialize().data() : data_ptr_,
+            index_data_size);
+    }
 
     std::shared_ptr<uint8_t[]> index_length(new uint8_t[sizeof(size_t)]);
-    auto index_size = data_.size();
+    auto index_size = size_;
     milvus::fastmem::FastMemcpy(
         index_length.get(), &index_size, sizeof(size_t));
 
@@ -410,9 +600,7 @@ ScalarIndexSort<T>::LoadWithoutAssemble(const BinarySet& index_binary,
     idx_to_offsets_ptr_ = idx_to_offsets_.data();
     idx_to_offsets_size_ = idx_to_offsets_.size();
 
-    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
-    is_built_ = true;
-    ComputeByteSize();
+    FinishLoad();
 
     LOG_INFO("load ScalarIndexSort done, field_id: {}, is_mmap:{}",
              field_id_,
@@ -459,15 +647,36 @@ ScalarIndexSort<T>::RowPositions() const {
 
 template <typename T>
 TargetBitmap
-ScalarIndexSort<T>::Membership(size_t n, const T* values, bool match) const {
+ScalarIndexSort<T>::MembershipSortedUnique(size_t n,
+                                           const T* values,
+                                           bool match) const {
+    AssertInfo(is_built_, "index has not been built");
+    return Membership(
+        n, values, match, std::is_integral_v<T> && !std::is_same_v<T, bool>);
+}
+
+template <typename T>
+TargetBitmap
+ScalarIndexSort<T>::Membership(size_t n,
+                               const T* values,
+                               bool match,
+                               bool sorted_unique) const {
     // NotIn must keep null rows false, so it starts from the validity bitmap.
     const auto initial = [&] {
         return match ? TargetBitmap(total_num_rows_) : valid_bitset_->clone();
     };
+    if (n == 0 || Empty()) {
+        return initial();
+    }
     const auto* positions = RowPositions();
     detail::SortedRanges ranges;
-    if (positions == nullptr ||
-        !detail::CollectSortedMatchRanges(begin(), end(), n, values, ranges)) {
+    if (compact_) {
+        compact_->CollectRanges(n, values, sorted_unique, ranges);
+    } else if (sorted_unique) {
+        detail::CollectOrderedMatchRanges(
+            begin(), end(), std::span<const T>(values, n), ranges);
+    } else if (positions == nullptr || !detail::CollectSortedMatchRanges(
+                                           begin(), end(), n, values, ranges)) {
         auto bitset = initial();
         auto validate = [](const T target, const auto& entry) {
             if (entry.a_ != target) {
@@ -501,7 +710,8 @@ ScalarIndexSort<T>::Membership(size_t n, const T* values, bool match) const {
     for (const auto& [lo, hi] : ranges) {
         matched += hi - lo;
     }
-    if (detail::NumericScanPays(total_num_rows_, matched, ranges.size())) {
+    if (positions != nullptr &&
+        detail::NumericScanPays(total_num_rows_, matched, ranges.size())) {
         return match ? detail::ScanPositionRanges(
                            positions, total_num_rows_, *valid_bitset_, ranges)
                      : detail::ScanPositionRangesComplement(
@@ -511,13 +721,9 @@ ScalarIndexSort<T>::Membership(size_t n, const T* values, bool match) const {
     auto bitset = initial();
     for (const auto& [lo, hi] : ranges) {
         if (match) {
-            for (auto it = begin() + lo; it != begin() + hi; ++it) {
-                bitset[it->idx_] = true;
-            }
+            SetRows<true>(bitset, lo, hi);
         } else {
-            for (auto it = begin() + lo; it != begin() + hi; ++it) {
-                bitset[it->idx_] = false;
-            }
+            SetRows<false>(bitset, lo, hi);
         }
     }
     return bitset;
@@ -562,24 +768,24 @@ ScalarIndexSort<T>::Range(const T& value, const OpType op) {
             return TargetBitmap(Count());
         }
     }
-    auto lb = begin();
-    auto ub = end();
+    size_t lb = 0;
+    size_t ub = size_;
     if (ShouldSkip(value, value, op)) {
         TargetBitmap bitset(Count());
         return bitset;
     }
     switch (op) {
         case OpType::LessThan:
-            ub = std::lower_bound(begin(), end(), IndexStructure<T>(value));
+            ub = Bound(value, false);
             break;
         case OpType::LessEqual:
-            ub = std::upper_bound(begin(), end(), IndexStructure<T>(value));
+            ub = Bound(value, true);
             break;
         case OpType::GreaterThan:
-            lb = std::upper_bound(begin(), end(), IndexStructure<T>(value));
+            lb = Bound(value, true);
             break;
         case OpType::GreaterEqual:
-            lb = std::lower_bound(begin(), end(), IndexStructure<T>(value));
+            lb = Bound(value, false);
             break;
         default:
             ThrowInfo(OpTypeInvalid,
@@ -611,61 +817,63 @@ ScalarIndexSort<T>::Range(const T& lower_bound_value,
         TargetBitmap bitset(Count());
         return bitset;
     }
-    auto lb = begin();
-    auto ub = end();
-    if (lb_inclusive) {
-        lb = std::lower_bound(
-            begin(), end(), IndexStructure<T>(lower_bound_value));
-    } else {
-        lb = std::upper_bound(
-            begin(), end(), IndexStructure<T>(lower_bound_value));
-    }
-    if (ub_inclusive) {
-        ub = std::upper_bound(
-            begin(), end(), IndexStructure<T>(upper_bound_value));
-    } else {
-        ub = std::lower_bound(
-            begin(), end(), IndexStructure<T>(upper_bound_value));
-    }
+    return SelectPositions(Bound(lower_bound_value, !lb_inclusive),
+                           Bound(upper_bound_value, ub_inclusive));
+}
 
-    return SelectPositions(lb, ub);
+template <typename T>
+size_t
+ScalarIndexSort<T>::Bound(T value, bool upper) const {
+    if (compact_) {
+        const auto& keys = compact_->dict_values_;
+        auto it = upper ? std::upper_bound(keys.begin(), keys.end(), value)
+                        : std::lower_bound(keys.begin(), keys.end(), value);
+        return compact_->dict_offsets_[it - keys.begin()];
+    }
+    const IndexStructure<T> key(value);
+    auto it = upper ? std::upper_bound(begin(), end(), key)
+                    : std::lower_bound(begin(), end(), key);
+    return it - begin();
+}
+
+template <typename T>
+template <bool Match>
+void
+ScalarIndexSort<T>::SetRows(TargetBitmap& bits,
+                            size_t first,
+                            size_t last) const {
+    if (compact_) {
+        const auto& rows = compact_->dict_doc_ids_;
+        for (size_t i = first; i < last; ++i) {
+            bits[rows[i]] = Match;
+        }
+    } else {
+        for (size_t i = first; i < last; ++i) {
+            bits[data_ptr_[i].idx_] = Match;
+        }
+    }
 }
 
 template <typename T>
 TargetBitmap
-ScalarIndexSort<T>::SelectPositions(const IndexStructure<T>* first,
-                                    const IndexStructure<T>* last) const {
+ScalarIndexSort<T>::SelectPositions(size_t first, size_t last) const {
     const size_t matched = last - first;
-    const size_t total_count = total_num_rows_;
     const auto* positions = RowPositions();
-    const bool complement = matched > total_count / 2;
-    const size_t written =
-        complement ? static_cast<size_t>(end() - begin()) - matched : matched;
-    if (positions != nullptr && detail::NumericScanPays(total_count, written)) {
-        return detail::ScanPositions(positions,
-                                     total_count,
-                                     *valid_bitset_,
-                                     static_cast<size_t>(first - begin()),
-                                     static_cast<size_t>(last - begin()));
+    const bool complement = matched > total_num_rows_ / 2;
+    const size_t written = complement ? size_ - matched : matched;
+    if (positions != nullptr &&
+        detail::NumericScanPays(total_num_rows_, written)) {
+        return detail::ScanPositions(
+            positions, total_num_rows_, *valid_bitset_, first, last);
     }
     if (complement) {
-        // Most elements are in range, initialize with `valid_bitset_` and set
-        // non-matching to false
-        TargetBitmap bitset = valid_bitset_->clone();
-        for (auto it = begin(); it < first; ++it) {
-            bitset[it->idx_] = false;
-        }
-        for (auto it = last; it < end(); ++it) {
-            bitset[it->idx_] = false;
-        }
+        auto bitset = valid_bitset_->clone();
+        SetRows<false>(bitset, 0, first);
+        SetRows<false>(bitset, last, size_);
         return bitset;
     }
-    // Fewer elements are in range, initialize with false and set matching to
-    // true
-    TargetBitmap bitset(total_count);
-    for (auto it = first; it < last; ++it) {
-        bitset[it->idx_] = true;
-    }
+    TargetBitmap bitset(total_num_rows_);
+    SetRows<true>(bitset, first, last);
     return bitset;
 }
 
@@ -678,19 +886,24 @@ ScalarIndexSort<T>::Reverse_Lookup(size_t idx) const {
     if (!(*valid_bitset_)[idx]) {
         return std::nullopt;
     }
-    auto offset = idx_to_offsets_ptr_[idx];
-    return operator[](offset).a_;
+    const auto pos = idx_to_offsets_ptr_[idx];
+    if (compact_) {
+        AssertInfo(pos >= 0 && static_cast<size_t>(pos) < size_,
+                   "invalid sorted position {}",
+                   pos);
+        return compact_->dict_values_[compact_->DictIndex(pos)];
+    }
+    return operator[](pos).a_;
 }
 
 template <typename T>
 bool
 ScalarIndexSort<T>::Reverse_Lookup(size_t idx, T& output) const {
-    AssertInfo(idx < idx_to_offsets_size_, "out of range of total count");
-    AssertInfo(is_built_, "index has not been built");
-    if (!(*valid_bitset_)[idx]) {
+    const auto value = ScalarIndexSort<T>::Reverse_Lookup(idx);
+    if (!value) {
         return false;
     }
-    output = operator[](idx_to_offsets_ptr_[idx]).a_;
+    output = *value;
     return true;
 }
 
@@ -700,29 +913,31 @@ ScalarIndexSort<T>::ShouldSkip(const T lower_value,
                                const T upper_value,
                                const milvus::OpType op) {
     if (!Empty()) {
-        auto lower_bound = begin();
-        auto upper_bound = rbegin();
+        const T min_value =
+            compact_ ? compact_->dict_values_.front() : begin()->a_;
+        const T max_value =
+            compact_ ? compact_->dict_values_.back() : rbegin()->a_;
         bool shouldSkip = false;
         switch (op) {
             case OpType::LessThan: {
-                shouldSkip = upper_value <= lower_bound->a_;
+                shouldSkip = upper_value <= min_value;
                 break;
             }
             case OpType::LessEqual: {
-                shouldSkip = upper_value < lower_bound->a_;
+                shouldSkip = upper_value < min_value;
                 break;
             }
             case OpType::GreaterThan: {
-                shouldSkip = lower_value >= upper_bound->a_;
+                shouldSkip = lower_value >= max_value;
                 break;
             }
             case OpType::GreaterEqual: {
-                shouldSkip = lower_value > upper_bound->a_;
+                shouldSkip = lower_value > max_value;
                 break;
             }
             case OpType::Range: {
-                shouldSkip = (lower_value > upper_bound->a_) ||
-                             (upper_value < lower_bound->a_);
+                shouldSkip =
+                    (lower_value > max_value) || (upper_value < min_value);
                 break;
             }
             default:
@@ -741,17 +956,18 @@ void
 ScalarIndexSort<T>::WriteEntries(storage::IndexEntryWriter* writer) {
     AssertInfo(is_built_, "index has not been built");
 
-    writer->PutMeta("index_length", data_.size());
+    writer->PutMeta("index_length", size_);
     writer->PutMeta("num_rows", total_num_rows_);
     writer->PutMeta("is_nested", is_nested_index_);
 
-    writer->WriteEntry(
-        "index_data", data_.data(), data_.size() * sizeof(IndexStructure<T>));
+    writer->WriteEntry("index_data",
+                       compact_ ? compact_->Materialize().data() : data_ptr_,
+                       size_ * sizeof(IndexStructure<T>));
 
     // Persist idx_to_offsets and valid_bitset to avoid recomputation at load.
     writer->WriteEntry("idx_to_offsets",
-                       idx_to_offsets_.data(),
-                       idx_to_offsets_.size() * sizeof(int32_t));
+                       idx_to_offsets_ptr_,
+                       idx_to_offsets_size_ * sizeof(int32_t));
     writer->WriteEntry("valid_bitset",
                        reinterpret_cast<const uint8_t*>(valid_bitset_->data()),
                        valid_bitset_->size_in_bytes());
@@ -933,9 +1149,7 @@ ScalarIndexSort<T>::LoadEntries(storage::IndexEntryReader& reader,
         idx_to_offsets_size_ = idx_to_offsets_.size();
     }
 
-    validity_kind_ = BitmapValidity::Classify(*valid_bitset_);
-    is_built_ = true;
-    ComputeByteSize();
+    FinishLoad();
 
     LOG_DEBUG("LoadEntries ScalarIndexSort done, field_id: {}, is_mmap:{}",
               field_id_,
