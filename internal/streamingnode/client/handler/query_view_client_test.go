@@ -82,6 +82,9 @@ func TestQueryPlanExecutionKeepsMVCCSourceAcrossAssignmentChange(t *testing.T) {
 		searchOnView: func(ctx context.Context, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
 			serverID, ok := contextutil.GetPickServerID(ctx)
 			require.True(t, ok)
+			if serverID == 102 {
+				return nil, viewerror.NewNotPrimaryError("replacement is not ready")
+			}
 			require.EqualValues(t, 101, serverID)
 			channel, err := decodeOutgoingQueryViewPChannel(ctx)
 			require.NoError(t, err)
@@ -586,6 +589,8 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 		return err
 	}
 	clear(calls)
+	require.True(t, viewerror.AsViewError(run(reader)).IsOnShutdown())
+	unavailable = nil
 	require.NoError(t, run(reader))
 	routes[0].Channel.AccessMode = types.AccessModeRO
 	routes[0].Channel.Term = 0
@@ -594,9 +599,9 @@ func TestQueryWALReplicaRouting(t *testing.T) {
 	promoted.Channel.Term = 10
 	require.NoError(t, run(reader))
 	require.NoError(t, run(writer))
-	require.Equal(t, map[int64]int{reader.Node.ServerID: 2, 1: 1}, calls)
+	require.Equal(t, map[int64]int{1: 1, 2: 1, 3: 1}, calls)
 	promoted.Channel.WALReplicaID++
-	require.True(t, viewerror.AsViewError(run(reader)).IsViewInvalidated())
+	require.NoError(t, run(reader))
 	foreign := *writer
 	foreign.Channel.Name = "p1"
 	require.ErrorContains(t, run(&foreign), "another WAL channel")
@@ -622,8 +627,8 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 		{"RO wait budget without hedging", []error{lagging, lagging}, false, nil},
 		{"RO retired", []error{viewerror.NewNotPrimaryError("removed"), viewerror.NewOnShutdownError("closing")}, false, nil},
 		{"RO unavailable", []error{status.Error(codes.Unavailable, "gone"), picker.ErrSubConnNotExist}, false, nil},
-		{"RO overloaded", []error{overload}, false, overload},
-		{"overloaded after transport failure", []error{picker.ErrSubConnNotReady, merr.ErrServiceTooManyRequests}, false, merr.ErrServiceTooManyRequests},
+		{"RO overloaded", []error{overload}, false, nil},
+		{"overloaded after transport failure", []error{picker.ErrSubConnNotReady, merr.ErrServiceTooManyRequests}, false, nil},
 		{"writer fenced", []error{picker.ErrSubConnNotReady, viewerror.NewOnShutdownError("closing"), viewerror.NewNotPrimaryError("moved")}, true, context.Canceled},
 		{"invalid", []error{context.DeadlineExceeded}, false, context.DeadlineExceeded},
 	} {
@@ -664,13 +669,15 @@ func TestQueryWALReplicaFailover(t *testing.T) {
 				require.Zero(t, reports.Times())
 			}
 			if tc.want == nil {
-				require.EqualValues(t, 1, selected.Node.ServerID)
+				require.EqualValues(t, ids[len(ids)-1], selected.Node.ServerID)
 			} else {
 				require.Nil(t, selected)
 			}
 			want := []int64{2, 3, 1}
 			if tc.want != nil {
 				want = want[:len(tc.failures)]
+			} else {
+				want = want[:len(tc.failures)+1]
 			}
 			require.Equal(t, want, ids)
 		})
@@ -960,11 +967,16 @@ func TestReplicaBoundPhaseTwoCallOptions(t *testing.T) {
 		owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
 		route := routes[1]
 		ctx := contextutil.WithQueryWALReplica(t.Context(), &route)
+		var attempts []int64
 		check := func(ctx context.Context, opts []grpc.CallOption) {
 			require.True(t, contextutil.IsFailFastPick(ctx))
 			id, ok := contextutil.GetPickServerID(ctx)
 			require.True(t, ok)
-			require.Equal(t, route.Node.ServerID, id)
+			attempts = append(attempts, id)
+			channel, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			require.Equal(t, id+10, channel.WALReplicaID)
+			require.Zero(t, channel.Term)
 			require.Equal(t, []grpc.CallOption{grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0)}, opts)
 		}
 		failure := viewerror.NewOnShutdownError("closed WAL")
@@ -993,6 +1005,7 @@ func TestReplicaBoundPhaseTwoCallOptions(t *testing.T) {
 		require.Same(t, failure, err)
 		_, err = client.QueryOnViewStream(ctx, route.Channel, &viewpb.QueryOnViewRequest{})
 		require.Same(t, failure, err)
+		require.Equal(t, []int64{1, 2, 3, 2, 3, 1, 3, 2, 1, 1, 2, 3}, attempts)
 	})
 }
 

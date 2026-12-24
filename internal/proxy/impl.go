@@ -2663,10 +2663,11 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 	isTopkReduce := false
 	isRecallEvaluation := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetSearchParams(), func(ctx context.Context) error {
 		rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, countFeatures)
 		countFeatures = false
-		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
+		if err == nil && merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce &&
+			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() && beginDQLRetry(ctx) {
 			// without optimize search
 			optimizedSearch = false
 			rsp, resultSizeInsufficient, isTopkReduce, isRecallEvaluation, err = node.search(ctx, request, reporting, optimizedSearch, false, false)
@@ -2687,10 +2688,10 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 			}
 		}
 		if err := merr.CheckRPCCall(rsp, err); err != nil {
-			return errors.Is(err, merr.ErrInconsistentRequery), err
+			return err
 		}
 		// search for ground truth and compute recall
-		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) {
+		if isRecallEvaluation && merr.Ok(rsp.GetStatus()) && beginDQLRetry(ctx) {
 			var rspGT *milvuspb.SearchResults
 			rspGT, _, _, _, err = node.search(ctx, request, reporting, false, true, false)
 			metrics.ProxyRecallSearchCount.WithLabelValues(
@@ -2700,11 +2701,11 @@ func (node *Proxy) Search(ctx context.Context, request *milvuspb.SearchRequest) 
 				request.GetCollectionName(),
 			).Inc()
 			if err := merr.CheckRPCCall(rspGT, err); err != nil {
-				return errors.Is(err, merr.ErrInconsistentRequery), err
+				return err
 			}
-			return false, computeRecall(rsp.GetResults(), rspGT.GetResults())
+			return computeRecall(rsp.GetResults(), rspGT.GetResults())
 		}
-		return false, nil
+		return nil
 	})
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
@@ -2942,10 +2943,11 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 	resultSizeInsufficient := false
 	isTopkReduce := false
 	countFeatures := true
-	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) (bool, error) {
+	err2 := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), nil, func(ctx context.Context) error {
 		rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, countFeatures)
 		countFeatures = false
-		if merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce && paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() {
+		if err == nil && merr.Ok(rsp.GetStatus()) && optimizedSearch && resultSizeInsufficient && isTopkReduce &&
+			paramtable.Get().AutoIndexConfig.EnableResultLimitCheck.GetAsBool() && beginDQLRetry(ctx) {
 			// without optimize search
 			optimizedSearch = false
 			rsp, resultSizeInsufficient, isTopkReduce, err = node.hybridSearch(ctx, request, reporting, optimizedSearch, false)
@@ -2965,8 +2967,7 @@ func (node *Proxy) HybridSearch(ctx context.Context, request *milvuspb.HybridSea
 				).Inc()
 			}
 		}
-		err = merr.CheckRPCCall(rsp, err)
-		return errors.Is(err, merr.ErrInconsistentRequery), err
+		return merr.CheckRPCCall(rsp, err)
 	})
 	if err2 != nil {
 		rsp.Status = merr.Status(err2)
@@ -3700,10 +3701,10 @@ func (node *Proxy) Query(ctx context.Context, request *milvuspb.QueryRequest) (r
 	reporting := node.requestUsage()
 	var result *milvuspb.QueryResults
 	var usageBytes querymeter.ReadBytes
-	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) (bool, error) {
+	err := node.retryDQL(ctx, request.GetDbName(), request.GetCollectionName(), request.GetQueryParams(), func(ctx context.Context) error {
 		var err error
 		result, usageBytes, err = node.executeQuery(ctx, request, reporting)
-		return false, merr.CheckRPCCall(result, err)
+		return merr.CheckRPCCall(result, err)
 	})
 	if err != nil {
 		return &milvuspb.QueryResults{Status: finishRequest(ctx, entry, merr.Status(err))}, nil
