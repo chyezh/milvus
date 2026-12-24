@@ -39,7 +39,7 @@ import (
 func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, params []*commonpb.KeyValuePair, execute func(context.Context) (bool, error)) error {
 	iteratorValue, _ := funcutil.TryGetAttrByKeyFromRepeatedKV(IteratorField, params)
 	isIterator, _ := strconv.ParseBool(iteratorValue)
-	refreshes := 0
+	viewRetries := 0
 	autoLoad := Params.ProxyCfg.EnableAutoLoad.GetAsBool()
 	timing := getDQLTiming(ctx)
 	defer timing.Stop()
@@ -56,11 +56,7 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 		}
 
 		if autoLoad {
-			shouldLoad, err := node.shouldLoadCollection(ctx, dbName, collectionName, attemptErr)
-			if err != nil {
-				return false, err
-			}
-			if shouldLoad {
+			if node.shouldLoadCollection(attemptErr) {
 				accesslog.SetColdSearch(ctx, true)
 				if err := node.ensureCollectionReady(ctx, dbName, collectionName); err != nil {
 					return false, err
@@ -76,9 +72,8 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 			timing.RetryWait()
 			return true, err
 		}
-		if !isIterator && shouldRefreshDQLView(ctx, err, refreshes) {
-			refreshes++
-			node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+		if !isIterator && node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
+			viewRetries++
 			again = true
 		}
 		if again {
@@ -99,39 +94,30 @@ func (node *Proxy) retryDQL(ctx context.Context, dbName, collectionName string, 
 	return err
 }
 
-func (node *Proxy) shouldLoadCollection(ctx context.Context, dbName, collectionName string, lastReadErr error) (bool, error) {
-	// Watch can still advertise old replicas after a read confirms release.
-	if errors.Is(lastReadErr, merr.ErrCollectionNotLoaded) {
-		return true, nil
-	}
-	if node.viewQueryClient == nil {
-		return false, nil
-	}
-	if err := merr.CheckHealthy(node.GetStateCode()); err != nil {
-		return false, err
-	}
-	collection, err := node.GetMetaCache().GetCollectionInfo(ctx, dbName, collectionName, 0)
-	if err != nil {
-		return false, err
-	}
-	available, err := node.viewQueryClient.Legacy().HasAvailableReplicas(ctx, collection.VChannels)
-	return !available, err
+func (node *Proxy) shouldLoadCollection(lastReadErr error) bool {
+	return errors.Is(lastReadErr, merr.ErrCollectionNotLoaded)
 }
 
-func shouldRefreshDQLView(ctx context.Context, err error, refreshes int) bool {
-	return refreshes < 3 && ctx.Err() == nil && errors.Is(err, merr.ErrQueryViewNotReady) &&
-		!merr.IsCanceledOrTimeout(err) && merr.GetErrorType(err) != merr.InputError
+func (node *Proxy) retryViewError(ctx context.Context, dbName, collectionName string, err error, retries int) bool {
+	if err == nil || retries >= 3 || ctx.Err() != nil || merr.IsCanceledOrTimeout(err) || merr.GetErrorType(err) == merr.InputError {
+		return false
+	}
+	if errors.Is(err, merr.ErrQueryViewSchemaMismatch) {
+		node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+		return true
+	}
+	// A retired retained plan needs a fresh request with the same schema.
+	return errors.Is(err, merr.ErrQueryViewNotReady)
 }
 
 // RetryRead implements taskmodel.QueryRunner.
 func (node *Proxy) RetryRead(ctx context.Context, dbName, collectionName string, read func(context.Context) error) error {
 	return taskmodel.RunDMLReadRetry(ctx, func(ctx context.Context, read func(context.Context) error) error {
-		refreshes := 0
+		viewRetries := 0
 		return node.retryDMLRead(ctx, dbName, collectionName, func(ctx context.Context) (bool, error) {
 			err := read(ctx)
-			if shouldRefreshDQLView(ctx, err, refreshes) {
-				refreshes++
-				node.GetMetaCache().RemoveCollection(ctx, dbName, collectionName)
+			if node.retryViewError(ctx, dbName, collectionName, err, viewRetries) {
+				viewRetries++
 				return true, err
 			}
 			return false, err
@@ -140,6 +126,7 @@ func (node *Proxy) RetryRead(ctx context.Context, dbName, collectionName string,
 }
 
 func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName string, read func(context.Context) (bool, error)) error {
+	accesslog.SetColdSearch(ctx, false)
 	var lastReadErr error
 	var terminalErr error
 	err := retry.Handle(ctx, func() (bool, error) {
@@ -148,12 +135,8 @@ func (node *Proxy) retryDMLRead(ctx context.Context, dbName, collectionName stri
 			return false, context.Cause(ctx)
 		}
 		if Params.ProxyCfg.EnableAutoLoad.GetAsBool() {
-			shouldLoad, err := node.shouldLoadCollection(ctx, dbName, collectionName, lastReadErr)
-			if err != nil {
-				terminalErr = err
-				return false, err
-			}
-			if shouldLoad {
+			if node.shouldLoadCollection(lastReadErr) {
+				accesslog.SetColdSearch(ctx, true)
 				if err := node.ensureCollectionReady(ctx, dbName, collectionName); err != nil {
 					if node.shouldRetryDMLLoad(err) {
 						return true, err
