@@ -1162,7 +1162,6 @@ func TestPercentileShardMergeAboveWorkerOutputLimit(t *testing.T) {
 }
 
 func TestLegacySearchHitSource(t *testing.T) {
-	setupTestReplicaRouting(t)
 	shard := qviews.ShardID{ReplicaID: 1, VChannel: "by-dev-rootcoord-dml_0_100v0"}
 	node := qviews.NewQueryNode(11)
 	worker := &legacyServiceClient{searchOnView: func(_ context.Context, _ qviews.WorkNode, req *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {

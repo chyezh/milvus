@@ -136,6 +136,65 @@ func TestReadHitsOnViewRequiresOriginalWorker(t *testing.T) {
 	checkInvalid(ctx)
 }
 
+func TestReadHitsOnViewRoutesToActualExecutingWALReplica(t *testing.T) {
+	routes := queryTestRoutes()
+	var executedNode int64
+	var readNode int64
+	var readChannel types.PChannelInfo
+	svc := &fakeViewQueryServiceClient{
+		searchOnView: func(ctx context.Context, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+			id, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			if id == routes[0].Node.ServerID {
+				return nil, viewerror.NewNotPrimaryError("writer unavailable for search")
+			}
+			executedNode = id
+			return &viewpb.SearchOnViewResponse{}, nil
+		},
+		readHitsOnView: func(ctx context.Context, _ *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+			id, ok := contextutil.GetPickServerID(ctx)
+			require.True(t, ok)
+			require.True(t, contextutil.IsFailFastPick(ctx))
+			ch, err := decodeOutgoingQueryViewPChannel(ctx)
+			require.NoError(t, err)
+			readNode = id
+			readChannel = ch
+			return &viewpb.ReadHitsOnViewResponse{}, nil
+		},
+	}
+	owner := newTestHandlerClient(nil, svc, nil)
+	owner.watcher = fakeAssignmentWatcher{assignment: &routes[0], replicas: routes}
+	client := owner.QueryViewClient()
+
+	var executed *types.PChannelInfoAssigned
+	searchCtx := contextutil.WithQueryWALReplica(t.Context(), &routes[0])
+	searchCtx = contextutil.WithQueryWALReplicaSink(searchCtx, &executed)
+	_, err := client.SearchOnView(searchCtx, types.PChannelInfo{Name: "p0"}, &viewpb.SearchOnViewRequest{})
+	require.NoError(t, err)
+	require.NotNil(t, executed)
+	require.Equal(t, executedNode, executed.Node.ServerID)
+	require.NotEqual(t, routes[0].Node.ServerID, executed.Node.ServerID)
+	require.Zero(t, executed.Channel.Term)
+
+	readCtx := contextutil.WithQueryWALReplica(t.Context(), executed)
+	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	require.NoError(t, err)
+	require.Equal(t, executed.Node.ServerID, readNode)
+	require.Equal(t, executed.Channel, readChannel)
+
+	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p1"}, &viewpb.ReadHitsOnViewRequest{})
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+
+	canceled, cancel := context.WithCancel(readCtx)
+	cancel()
+	_, err = client.ReadHitsOnView(canceled, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	require.ErrorIs(t, err, context.Canceled)
+
+	owner.lifetime.SetState(typeutil.LifetimeStateStopped)
+	_, err = client.ReadHitsOnView(readCtx, types.PChannelInfo{Name: "p0"}, &viewpb.ReadHitsOnViewRequest{})
+	require.ErrorIs(t, err, ErrClientClosed)
+}
+
 func TestHandlerClientViewQueryRoutesByStreamingWorkNode(t *testing.T) {
 	searchReq := &viewpb.SearchOnViewRequest{}
 	searchResp := &viewpb.SearchOnViewResponse{}
@@ -353,10 +412,15 @@ func (c *fakeQueryPlanServiceClient) GetMVCCTimestamp(ctx context.Context, req *
 
 type fakeViewQueryServiceClient struct {
 	viewpb.ViewQueryServiceClient // Retain the unused Requery RPC contract.
+	readHitsOnView                func(context.Context, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error)
 	searchOnView                  func(context.Context, *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error)
 	searchOnViewStream            func(context.Context) (viewpb.ViewQueryService_SearchOnViewStreamClient, error)
 	queryOnView                   func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error)
 	queryOnViewStream             func(context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error)
+}
+
+func (c *fakeViewQueryServiceClient) ReadHitsOnView(ctx context.Context, req *viewpb.ReadHitsOnViewRequest, _ ...grpc.CallOption) (*viewpb.ReadHitsOnViewResponse, error) {
+	return c.readHitsOnView(ctx, req)
 }
 
 func (c *fakeViewQueryServiceClient) SearchOnView(ctx context.Context, req *viewpb.SearchOnViewRequest, _ ...grpc.CallOption) (*viewpb.SearchOnViewResponse, error) {

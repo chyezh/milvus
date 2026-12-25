@@ -104,6 +104,10 @@ func observeViewRPC[T any](ctx context.Context, c *circuitBreakingViewClient, no
 			if result.GetLegacyResults() != nil {
 				err = merr.Error(result.GetLegacyResults().GetStatus())
 			}
+		case *viewpb.ReadHitsOnViewResponse:
+			if result.GetLegacyResults() != nil {
+				err = merr.Error(result.GetLegacyResults().GetStatus())
+			}
 		}
 	}
 	return resp, c.workerError(ctx, node, shard, version, started, err)
@@ -123,6 +127,10 @@ func (c *circuitBreakingViewClient) QueryOnView(ctx context.Context, node qviews
 
 func (c *circuitBreakingViewClient) StatisticsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.StatisticsOnViewRequest) (*viewpb.StatisticsOnViewResponse, error) {
 	return observeViewRPC(ctx, c, node, req.ShardId, req.Version, func() (*viewpb.StatisticsOnViewResponse, error) { return c.inner.StatisticsOnView(ctx, node, req) })
+}
+
+func (c *circuitBreakingViewClient) ReadHitsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return observeViewRPC(ctx, c, node, req.ShardId, req.Version, func() (*viewpb.ReadHitsOnViewResponse, error) { return c.inner.ReadHitsOnView(ctx, node, req) })
 }
 
 type workerChunk interface {

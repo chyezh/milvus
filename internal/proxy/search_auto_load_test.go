@@ -19,6 +19,7 @@ package proxy
 import (
 	"context"
 	"net"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -394,12 +395,25 @@ func (s *dqlRetryServer) GetQueryPlan(_ context.Context, req *viewpb.GetQueryPla
 	if err := s.failure("plan"); err != nil {
 		return nil, err
 	}
+	replicaID := s.replicaID.Load()
+	var version int64
+	excludedViews := req.GetRoutingConstraints().GetExcludedQueryViews()
+	for slices.ContainsFunc(excludedViews, func(v *viewpb.QueryViewIdentity) bool {
+		return v.GetReplicaId() == replicaID && v.GetVersion().GetQueryVersion() == version
+	}) {
+		version++
+	}
+	nodeID := int64(11)
+	excludedNodes := req.GetRoutingConstraints().GetExcludedQueryNodeIds()
+	for slices.Contains(excludedNodes, nodeID) {
+		nodeID++
+	}
 	plan := &viewpb.QueryPlan{
-		ShardId: &viewpb.ShardID{Vchannel: req.GetVchannel(), ReplicaId: s.replicaID.Load()},
-		Version: &viewpb.QueryViewVersion{},
+		ShardId: &viewpb.ShardID{Vchannel: req.GetVchannel(), ReplicaId: replicaID},
+		Version: &viewpb.QueryViewVersion{QueryVersion: version},
 		Mvcc:    &viewpb.QueryPlanMVCC{GrowingTimetick: 1000, TransformingTimetick: 1000},
 		WorkNodes: []*viewpb.QueryPlanWorkNode{{Node: &viewpb.QueryPlanWorkNode_QueryNode{
-			QueryNode: &viewpb.QueryWorkNode{NodeId: 11},
+			QueryNode: &viewpb.QueryWorkNode{NodeId: nodeID},
 		}}},
 	}
 	if search := req.GetLegacySearchRequest(); search != nil {

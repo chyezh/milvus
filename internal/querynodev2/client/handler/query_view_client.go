@@ -157,7 +157,7 @@ func (qvc *queryViewClient) StatisticsOnView(ctx context.Context, nodeID int64, 
 }
 
 func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, nodeID int64, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
-	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
+	return executeViewQueryRPC(ctx, qvc, nodeID, func(ctx context.Context, client viewpb.ViewQueryServiceClient, _ <-chan struct{}) (*viewpb.ReadHitsOnViewResponse, error) {
 		return client.ReadHitsOnView(ctx, req)
 	})
 }

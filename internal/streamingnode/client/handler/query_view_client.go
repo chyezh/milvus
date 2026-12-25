@@ -274,10 +274,28 @@ func queryViewRPCNeedsWaitForReady(err error) bool {
 
 func (qvc *queryViewClient) ReadHitsOnView(ctx context.Context, pchannel types.PChannelInfo, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
 	// Never resolve a fresh PChannel owner for offsets from an earlier Search.
-	if contextutil.QueryWALReplica(ctx) == nil {
+	source := contextutil.QueryWALReplica(ctx)
+	if source == nil {
 		return nil, viewerror.NewViewInvalidated("missing original WAL replica for Search hit read")
 	}
-	return executeViewQueryRPC(ctx, qvc, pchannel, viewpb.ViewQueryService_ReadHitsOnView_FullMethodName, func(ctx context.Context, client viewpb.ViewQueryServiceClient) (*viewpb.ReadHitsOnViewResponse, error) {
-		return client.ReadHitsOnView(ctx, req)
-	})
+	if source.Channel.Name != pchannel.Name {
+		return nil, viewerror.NewViewInvalidated("Search hit read belongs to another WAL channel")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !qvc.owner.lifetime.Add(typeutil.LifetimeStateWorking) {
+		return nil, ErrClientClosed
+	}
+	defer qvc.owner.lifetime.Done()
+	if !qvc.owner.watcher.HasReplica(ctx, pchannel.Name, source.Node.ServerID, source.Channel.WALReplicaID) {
+		return nil, viewerror.NewViewInvalidated("WAL replica removed after Search")
+	}
+	client, err := qvc.viewQueryService.GetService(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, source.Node.ServerID))
+	rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, readChannel(source.Channel))
+	return client.ReadHitsOnView(rpcCtx, req, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
 }

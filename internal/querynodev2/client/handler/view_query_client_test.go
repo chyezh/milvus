@@ -505,9 +505,10 @@ func TestViewSessionFailureAtDispatch(t *testing.T) {
 		search, searchErr := client.SearchOnViewStream(t.Context(), 11, &viewpb.SearchOnViewRequest{})
 		query, queryErr := client.QueryOnViewStream(t.Context(), 11, &viewpb.QueryOnViewRequest{})
 		_, statsErr := client.StatisticsOnView(t.Context(), 11, &viewpb.StatisticsOnViewRequest{})
+		_, readHitsErr := client.ReadHitsOnView(t.Context(), 11, &viewpb.ReadHitsOnViewRequest{})
 		require.Nil(t, search)
 		require.Nil(t, query)
-		for _, err := range []error{searchErr, queryErr, statsErr} {
+		for _, err := range []error{searchErr, queryErr, statsErr, readHitsErr} {
 			var missing *viewerror.NodeSessionUnavailable
 			require.ErrorAs(t, err, &missing)
 			require.Equal(t, changed, missing.Changed)

@@ -298,10 +298,13 @@ func executeWALReplicaRPC[T any](
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
+		target := route
+		target.Channel = readChannel(route.Channel)
 		rpcCtx := contextutil.WithFailFastPick(contextutil.WithPickServerID(ctx, route.Node.ServerID))
-		rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, readChannel(route.Channel))
+		rpcCtx = worknodehandler.EncodeQueryViewPChannelToOutgoingContext(rpcCtx, target.Channel)
 		resp, err := call(rpcCtx, client, grpc.WaitForReady(false), grpc.MaxRetryRPCBufferSize(0))
 		if err == nil {
+			contextutil.RecordQueryWALReplica(ctx, &target)
 			return resp, nil
 		}
 		if ctx.Err() != nil {

@@ -115,8 +115,9 @@ func (node *Proxy) retryReadFailure(ctx context.Context, dbName, collectionName 
 		return beginDQLRetry(ctx)
 	case errors.IsAny(err, merr.ErrQueryViewNotReady, merr.ErrServiceUnavailable):
 		// Ordinary batch failures already exhausted shard-local recovery.
+		// Iterators retain their original snapshot binding and cannot re-plan.
 		r := queryclient.QueryRetryContextFromContext(ctx)
-		return r.RetainedFailure() && r.WorkerAttributedFailure() && !queryclient.IsAllCandidatesExcluded(err) && beginDQLRetry(ctx)
+		return !iterator && r.RetainedFailure() && r.WorkerAttributedFailure() && !queryclient.IsAllCandidatesExcluded(err) && beginDQLRetry(ctx)
 	default:
 		return false
 	}

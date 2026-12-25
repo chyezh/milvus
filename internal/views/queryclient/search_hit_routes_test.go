@@ -13,6 +13,8 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/schemapb"
 	"github.com/milvus-io/milvus/internal/util/searchutil/hitlocation"
+	searchstream "github.com/milvus-io/milvus/internal/util/searchutil/reduce_stream"
+	"github.com/milvus-io/milvus/internal/util/streamingutil/service/balancer/picker"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/service/contextutil"
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
@@ -166,10 +168,169 @@ func TestSearchHitRPCsKeepIssuingWALReplica(t *testing.T) {
 }
 
 func TestSearchHitReadErrors(t *testing.T) {
-	for _, err := range []error{viewerror.NewViewInvalidated("expired"), viewerror.NewViewNotFound("gone"), viewerror.NewOnShutdownError("stopping"), viewerror.NewNotPrimaryError("moved"), status.Error(codes.Unavailable, "disconnected")} {
+	for _, err := range []error{
+		viewerror.NewViewInvalidated("expired"),
+		viewerror.NewViewNotFound("gone"),
+		viewerror.NewOnShutdownError("stopping"),
+		viewerror.NewNotPrimaryError("moved"),
+		status.Error(codes.Unavailable, "disconnected"),
+		&viewerror.NodeSessionUnavailable{NodeID: 11, Cause: picker.ErrSubConnNotExist},
+	} {
 		require.ErrorIs(t, hitReadError(err), merr.ErrQueryViewNotReady)
 	}
 	require.True(t, errors.Is(hitReadError(context.Canceled), context.Canceled))
 	require.True(t, errors.Is(hitReadError(context.DeadlineExceeded), context.DeadlineExceeded))
 	require.ErrorIs(t, hitReadError(merr.ErrParameterInvalid), merr.ErrParameterInvalid)
+}
+
+type fakeLocationStream struct {
+	chunk *internalpb.SearchResults
+}
+
+func (s *fakeLocationStream) Recv() (*internalpb.SearchResults, error) {
+	c := s.chunk
+	s.chunk = nil
+	return c, nil
+}
+func (*fakeLocationStream) Interrupt() (*internalpb.SearchResults, error) { return nil, nil }
+func (*fakeLocationStream) Close() error                                  { return nil }
+
+type recordingLocationViewClient struct {
+	ViewQueryServiceClient
+	executed *types.PChannelInfoAssigned
+	reads    *testPhysicalReads
+}
+
+func (c *recordingLocationViewClient) SearchOnView(ctx context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+	contextutil.RecordQueryWALReplica(ctx, c.executed)
+	return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{
+		HitLocations: &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}},
+	}}, nil
+}
+
+func (c *recordingLocationViewClient) SearchOnViewStream(ctx context.Context, _ qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (searchstream.ReduceStream, error) {
+	contextutil.RecordQueryWALReplica(ctx, c.executed)
+	return &fakeLocationStream{chunk: &internalpb.SearchResults{
+		HitLocations: &internalpb.SearchHitLocations{SegmentIds: []int64{9}, SegmentOffsets: []int64{4}},
+	}}, nil
+}
+
+func (c *recordingLocationViewClient) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return nil, nil
+}
+
+func (c *recordingLocationViewClient) ReadHitsOnView(ctx context.Context, node qviews.WorkNode, req *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return c.reads.ReadHitsOnView(ctx, node, req)
+}
+
+func TestSearchHitLocationClientTracksExecutingWALReplica(t *testing.T) {
+	paramtable.Init()
+	planned := &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 1}, Channel: types.PChannelInfo{Name: "p0", WALReplicaID: 11}}
+	executed := &types.PChannelInfoAssigned{Node: types.StreamingNodeInfo{ServerID: 2}, Channel: types.PChannelInfo{Name: "p0", WALReplicaID: 12}}
+	reads := &testPhysicalReads{}
+	inner := &recordingLocationViewClient{executed: executed, reads: reads}
+	routes := &searchHitRoutes{client: inner}
+	client := &locationSearchClient{ViewQueryServiceClient: inner, routes: routes}
+	ctx := contextutil.WithQueryWALReplica(t.Context(), planned)
+	node := qviews.StreamingNode{PChannel: "p0"}
+	req := &viewpb.SearchOnViewRequest{ShardId: &viewpb.ShardID{Vchannel: "v0"}}
+
+	resp, err := client.SearchOnView(ctx, node, req)
+	require.NoError(t, err)
+	_, err = routes.Read(ctx, resp.GetLegacyResults().GetHitLocations(), []int64{101}, nil)
+	require.NoError(t, err)
+	require.Same(t, executed, reads.readReplica)
+
+	reads.readReplica = nil
+	stream, err := client.SearchOnViewStream(ctx, node, req)
+	require.NoError(t, err)
+	chunk, err := stream.Recv()
+	require.NoError(t, err)
+	_, err = routes.Read(ctx, chunk.GetHitLocations(), []int64{101}, nil)
+	require.NoError(t, err)
+	require.Same(t, executed, reads.readReplica)
+}
+
+type fakeReadHitsViewService struct {
+	ViewQueryServiceClient
+	changed chan struct{}
+	resp    *viewpb.ReadHitsOnViewResponse
+	err     error
+}
+
+func (f *fakeReadHitsViewService) UnavailableQueryNodes() ([]int64, <-chan struct{}) {
+	return nil, f.changed
+}
+
+func (f *fakeReadHitsViewService) ReadHitsOnView(context.Context, qviews.WorkNode, *viewpb.ReadHitsOnViewRequest) (*viewpb.ReadHitsOnViewResponse, error) {
+	return f.resp, f.err
+}
+
+func TestSearchHitRoutesCircuitBreakerAndRetryContext(t *testing.T) {
+	paramtable.Init()
+	shardID := &viewpb.ShardID{ReplicaId: 1, Vchannel: "v0"}
+	version := &viewpb.QueryViewVersion{QueryVersion: 3}
+	for _, tc := range []struct {
+		name           string
+		resp           *viewpb.ReadHitsOnViewResponse
+		err            error
+		wantErr        error
+		wantAttributed bool
+		wantRetained   bool
+		wantViewExcl   bool
+		wantNodeExcl   bool
+	}{
+		{
+			name:           "view invalidated excludes view and marks retained",
+			err:            viewerror.NewViewInvalidated("expired"),
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: true,
+			wantRetained:   true,
+			wantViewExcl:   true,
+		},
+		{
+			name:           "gone node excludes node and marks retained",
+			err:            &viewerror.NodeSessionUnavailable{NodeID: 11, Cause: picker.ErrSubConnNotExist, Gone: true},
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: true,
+			wantRetained:   true,
+			wantNodeExcl:   true,
+		},
+		{
+			name:           "rate limit status is terminal",
+			resp:           &viewpb.ReadHitsOnViewResponse{LegacyResults: &internalpb.RetrieveResults{Status: merr.Status(merr.ErrServiceRateLimit)}},
+			wantErr:        merr.ErrServiceRateLimit,
+			wantAttributed: true,
+			wantRetained:   false,
+		},
+		{
+			name:           "local client error is not worker attributed",
+			err:            &viewerror.LocalClientError{Cause: viewerror.NewOnShutdownError("closing")},
+			wantErr:        merr.ErrQueryViewNotReady,
+			wantAttributed: false,
+			wantRetained:   false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := make(chan struct{})
+			inner := &fakeReadHitsViewService{changed: changed, resp: tc.resp, err: tc.err}
+			shardClient := newShardViewQueryClient(2, nil, inner)
+			defer shardClient.Close()
+			routes := &searchHitRoutes{client: shardClient.queryServiceClient}
+			loc := &internalpb.SearchHitLocations{SegmentIds: []int64{7}, SegmentOffsets: []int64{8}}
+			req := &viewpb.SearchOnViewRequest{ShardId: shardID, Version: version, LegacyReq: &internalpb.SearchRequest{CollectionID: 100}}
+			require.NoError(t, routes.recorder(t.Context(), qviews.QueryNode{ID: 11}, req)(&internalpb.SearchResults{HitLocations: loc}))
+
+			r := NewQueryRetryContext()
+			ctx := WithQueryRetryContext(t.Context(), r)
+			_, err := routes.Read(ctx, loc, []int64{101}, nil)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.wantAttributed, r.WorkerAttributedFailure())
+			require.Equal(t, tc.wantRetained, r.RetainedFailure())
+
+			_, attempt := shardClient.breaker.begin(ctx, "v0", nil, changed)
+			require.Equal(t, tc.wantViewExcl, len(attempt.constraints.GetExcludedQueryViews()) > 0)
+			require.Equal(t, tc.wantNodeExcl, len(attempt.constraints.GetExcludedQueryNodeIds()) > 0)
+		})
+	}
 }
