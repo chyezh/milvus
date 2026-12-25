@@ -146,11 +146,11 @@ func (w *walAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryP
 }
 
 type queryPlanner struct {
-	recoveryWaitBudget time.Duration
-	skipFeedback       bool
-	views              *snview.SNQueryViewHandler
-	resolve            func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
-	resources          interface {
+	roWaitDeadline time.Time
+	skipFeedback   bool
+	views          *snview.SNQueryViewHandler
+	resolve        func(context.Context, *viewpb.GetQueryPlanRequest, string) (*viewpb.QueryPlanMVCC, error)
+	resources      interface {
 		GetQueryReadRuntime(qviews.QueryViewKey) (*queryresource.ReadRuntime, bool)
 	}
 }
@@ -170,13 +170,13 @@ func (p queryPlanner) plan(ctx context.Context, req *viewpb.GetQueryPlanRequest,
 		}
 	})
 	route := lb.RouteRequest{
-		RecoveryWaitBudget: p.recoveryWaitBudget,
-		VChannel:           req.GetVchannel(),
-		PartitionIDs:       req.GetPartitionIds(),
-		PrimaryOnly:        req.GetPrimaryOnly(),
-		BypassHandoff:      req.GetBypassHandoff(),
-		TargetOnly:         req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
-		Exclusions:         qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
+		RecoveryWaitDeadline: p.roWaitDeadline,
+		VChannel:             req.GetVchannel(),
+		PartitionIDs:         req.GetPartitionIds(),
+		PrimaryOnly:          req.GetPrimaryOnly(),
+		BypassHandoff:        req.GetBypassHandoff(),
+		TargetOnly:           req.GetStatisticsRequest() != nil || requestIgnoresGrowing(req),
+		Exclusions:           qviews.NewQueryRoutingExclusions(req.GetVchannel(), req.GetRoutingConstraints()),
 	}
 	var schemaVersion int32
 	switch request := req.GetRequest().(type) {
@@ -274,17 +274,17 @@ func (p queryPlanner) buildPlannedQueryForLease(ctx context.Context, req *viewpb
 	// Fix one MVCC and wait for the selected runtime's data visibility.
 	// Query admission and schema identity come from the acquired View.
 	waitCtx := ctx
-	if p.recoveryWaitBudget > 0 {
+	if !p.roWaitDeadline.IsZero() {
 		var cancel context.CancelFunc
-		waitCtx, cancel = context.WithTimeout(ctx, p.recoveryWaitBudget)
+		waitCtx, cancel = snview.WithROWaitDeadline(ctx, p.roWaitDeadline)
 		defer cancel()
 	}
 	if err := runtime.WaitMVCCVisible(waitCtx, mvcc.GetGrowingTimetick(), mvcc.GetTransformingTimetick()); err != nil {
-		if p.recoveryWaitBudget > 0 {
+		if !p.roWaitDeadline.IsZero() {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(waitCtx) {
 				return nil, viewerror.NewNotPrimaryError("query replica MVCC is not visible for %s", viewShardID.String())
 			}
 		}

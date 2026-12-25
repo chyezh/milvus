@@ -53,7 +53,7 @@ scope capable of resolving that failure, eliminating multiplicative retries:
    `[RW, RO1..ROk]` replicas so a healthy RW keeps its normal `1/(K+1)` first-choice
    share. If the first choice is an RO and reports `NotPrimary` / `ViewNotFound`
    (local lag or missing View), it jumps **directly to `sourceWAL`** (at most one
-   RO `roScopeWaitBudget` wait, avoiding `K × 50ms` linear tail latency). Only if
+   RO readiness wait before source fallback). Only if
    `sourceWAL` itself is unavailable, removed, or overloaded does it try remaining
    healthy WAL replicas under a shared fallback deadline. Because RO lag,
    shutdown, or overload fails over inside the SN branch alone, sibling QueryNode
@@ -187,11 +187,12 @@ can lag the writer and have fewer serving Views: if it reports `ViewNotFound` or
 `ALL_CANDIDATES_EXCLUDED`, `WALReplicaExecutor` continues through the remaining
 routes, including the RW, with the same exclusions. Either error from the writer
 returns immediately. If every route is an RO reporting one of these two errors,
-the handler returns the last error without waiting for an assignment change. If
-every healthy WAL replica reports `ErrServiceTooManyRequests`, Layer 1-A returns
-that overload immediately without waiting for assignment changes, and Layer 2
-does not replan another QueryView replica because all QueryView replicas of the
-VChannel share the same PChannel WAL group.
+the handler returns the last error without waiting for an assignment change.
+If a snapshot exhausts its routes with both overload and transient View or MVCC
+lag, Layer 1-A returns the lag error immediately so Layer 2 can replan without
+waiting for an assignment change. If every reachable, serving WAL replica is
+overloaded, Layer 1-A returns the tagged overload immediately. All QueryView
+replicas of the VChannel share the same PChannel WAL group.
 Each WAL selects its own eligible QueryView with the same handoff policy and
 request exclusions, independently of the physical WAL rotation.
 
@@ -204,19 +205,18 @@ through Layer 1-A `WALReplicaExecutor`:
   replicas of the PChannel (so a healthy RW keeps `1/(K+1)` first-choice traffic).
   If the first-choice candidate is not `sourceWAL` and reports `NotPrimary` or
   `ViewNotFound` (local lag or missing View), `WALReplicaExecutor` jumps
-  **directly to `sourceWAL`** (paying at most one RO wait budget, never
-  `K × roScopeWaitBudget`). Only if `sourceWAL` itself is absent, unavailable, or
-  overloaded does it try remaining healthy WAL replicas under a shared fallback
-  deadline.
-- On an RO, `roWALAdaptorImpl.OpenScope` applies a short bounded wait
-  (`roScopeWaitBudget`, default 30–50 ms, bounded by caller `ctx`) covering local
-  View readiness, `WaitThrough(max(G, T))`, and `WaitMVCCVisible(G, T)` without
-  gating on the periodic `writerPersistedTimeTick` heartbeat. RW entry
-  (`walAdaptorImpl.OpenScope`) passes `waitBudget = 0` (full caller `ctx`) when
-  delegating to `w.readSide`, so RW fallback is never truncated by the RO budget.
-  The short wait context applies strictly to `OpenScope` and never leaks into
-  `Pin` or native execution. If an RO lacks the exact Up View or exceeds
-  `roScopeWaitBudget` while the caller is alive, it returns
+  **directly to `sourceWAL`** after at most one RO readiness wait.
+  Only if `sourceWAL` itself is absent, unavailable, or overloaded does it try
+  remaining healthy WAL replicas under a shared fallback deadline.
+- RO Phase 1 and Phase 2 each use a [per-RPC readiness budget](query_plan.md#ro-readiness-budget)
+  of `queryView.roWaitTimeTickMultiplier × proxy.timeTickInterval` (default
+  `4 × 200 ms`), capped at half the remaining caller time when a deadline exists.
+  Phase 1 shares it across recovery, physical coverage and visibility. Phase 2
+  `OpenScope` shares it across `WaitThrough(max(G,T))`, View recovery and
+  `WaitMVCCVisible(G,T)` without a periodic heartbeat gate. With zero budget,
+  only fully caught-up replicas can serve. RW delegation, `Pin` and native execution use the caller context.
+  The exact View may be Ready (call reference only) or Up (renewable lease).
+  A missing or unusable View or an expired wait with a live caller returns
   `VIEW_CODE_NOT_PRIMARY` — never `VIEW_CODE_VIEW_INVALIDATED` — so
   `WALReplicaExecutor` switches with zero backoff without canceling sibling
   QueryNode workers.
@@ -228,13 +228,15 @@ through Layer 1-A `WALReplicaExecutor`:
   triggers writer assignment error reports.
 - If a non-`sourceWAL` replica returns `NOT_PRIMARY`, `ON_SHUTDOWN`,
   `codes.Unavailable`, `ErrSubConnNotExist`, `ErrSubConnNotReady`,
-  `VIEW_NOT_FOUND`, or `ErrServiceTooManyRequests`, Layer 1-A fails over with
+  `VIEW_NOT_FOUND`, `VIEW_INVALIDATED`, `ALL_CANDIDATES_EXCLUDED`, or
+  `ErrServiceTooManyRequests`, Layer 1-A fails over with
   zero backoff (jumping straight to `sourceWAL` first when `sourceWAL` is live
   and untried). Contract errors (`VIEW_CODE_STALE_QUERY_SCHEMA`, input errors,
   caller cancellation) never rotate across WAL replicas. If `sourceWAL` itself
-  returns `VIEW_INVALIDATED`, or if all candidates fail, Layer 1-A propagates the
-  error to Layer 2 (tagging SN/WAL-group overload so Layer 2 will not wastefully
-  replan QN replicas).
+  returns `VIEW_INVALIDATED`, Layer 1-A propagates it immediately. On exhaustion,
+  removal of `sourceWAL` takes precedence and invalidates the plan. Otherwise,
+  when overload and lag coexist, Layer 1-A returns the lag error to Layer 2
+  even if `sourceWAL` was overloaded.
 - SN failures stay outside the cross-request QN circuit breaker.
 Requests retain the plan's View version and `QueryPlanMVCC`. The legacy
 request timestamp is GrowingTimetick on SN and TransformingTimetick on QN.
@@ -349,7 +351,7 @@ Every RPC failure is classified into four non-overlapping quadrants:
 | --- | --- | --- | --- | --- | --- | --- |
 | **Q1 Terminal** | `InvalidArgument`, `Canceled`, `DeadlineExceeded`, expression/dimension errors | Propagate | Propagate | Propagate | Return immediately | Never |
 | **Q2 Node / View lifecycle** | `NodeSessionUnavailable` (`Gone`/`!Gone`), `ON_SHUTDOWN`, `codes.Unavailable`, `ErrSubConnNotReady`, `VIEW_NOT_FOUND`, `VIEW_INVALIDATED`, `NOT_PRIMARY` | 0-backoff switch within WAL group (`sourceWAL` `VIEW_INVALIDATED` propagates) | No retry; wrap `workNodeFailure` | Update Tier 1/Tier 2 → 0-backoff replan; bounded wait on `ALL_CANDIDATES_EXCLUDED` | Requery or post-output stream only: retry carrying `failedNodes` | `Gone` / exact View → **Tier 1**; others → **Tier 2** |
-| **Q3 Overload / backpressure** | `ErrServiceTooManyRequests` (`SQScheduler` admission / queue-wait timeout) | 0-backoff switch within WAL group; propagate if all WALs overloaded | No retry; propagate | QN overload only: if `has_alternative_replica && !overloadSwitched`, 0-backoff switch **once** with `excluded_replica_ids=[lastReplica]`; else return immediately. SN/WAL-group overload: return immediately (no replan) | Never retry; return backpressure to caller | **Never** |
+| **Q3 Overload / backpressure** | `ErrServiceTooManyRequests` (`SQScheduler` admission / queue-wait timeout) | 0-backoff switch within WAL group, tag only if all reachable, serving WAL replicas are overloaded | No retry; propagate | QN overload only: if `has_alternative_replica && !overloadSwitched`, 0-backoff switch **once** with `excluded_replica_ids=[lastReplica]`; else return immediately. SN/WAL-group overload: return immediately (no replan) | Never retry; return backpressure to caller | **Never** |
 | **Q4 Single-node transient system error** | Worker-attributed retryable system errors already preserved in gRPC `commonpb.Status` details (`merr.GetErrorType == SystemError && merr.IsRetryableErr`, e.g., `merr.ErrServiceUnavailable`, transient segcore/IO codes; strictly excluding `ErrServiceRateLimit`, `ErrIoTooManyRequests`, unattributed errors, and bare `VIEW_CODE_UNKNOWN` without details) | 0-backoff switch within WAL group | No retry; wrap `workNodeFailure` | If `has_alternative_replica`: one-shot soft avoidance + 0-backoff replan; if no alternative replica: **do not** hard-exclude the sole QN — short jittered backoff (30–80 ms) and retry within budget | Requery or stream `Recv` only: retry carrying `failedNodes` | **One-shot soft avoidance only** (never hard-excludes sole QN) |
 
 Key overload, arbitration, and streaming invariants:
@@ -357,6 +359,10 @@ Key overload, arbitration, and streaming invariants:
 - **Autonomous server load shedding**: `SQScheduler` backpressure is never bypassed
   by client hints. Overload errors never enter Tier 1 or Tier 2 circuit-breaker
   tables so busy nodes are never blackholed.
+- **WAL-group overload** requires at least one `ErrServiceTooManyRequests` and
+  no response indicating transient View or MVCC lag (`NOT_PRIMARY`,
+  `VIEW_NOT_FOUND`, or `VIEW_INVALIDATED`). Shutdown, unavailable connections,
+  and `ALL_CANDIDATES_EXCLUDED` provide no evidence of lag.
 - **At most one QN overload switch per logical shard**: Across all retry rounds,
   each logical `(collectionID, vchannel)` may perform at most one
   `excluded_replica_ids=[lastReplica]` failover for a QN
@@ -426,7 +432,7 @@ normal RO lag jumps straight to `sourceWAL` (at most `2` WAL attempts when
 
 With `N=8, Qn=4, K=3 (W=4), A=4, R=3`, healthy-source Strong batch caps at
 `8 × 4 × (1+4+2) = 224` RPCs (vs `288` if traversing all `K` ROs), and normal
-Strong RO-lag tail penalty is strictly `<= 1 × roScopeWaitBudget` (30–50 ms).
+Strong RO lag costs at most one RO readiness wait before source fallback.
 Loaded-but-no-View, stale-plan, and `ALL_CANDIDATES_EXCLUDED` waits remain
 separately bounded by `routingWaitBudget` and caller deadline without consuming
 `A`, and zero-progress immediate loops are capped with jittered backoff.

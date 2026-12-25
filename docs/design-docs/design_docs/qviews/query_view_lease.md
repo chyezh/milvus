@@ -12,7 +12,8 @@ the Coordinator's prepare/publish obligation.
 Keep an accessed SN QueryView in Up long enough for Phase 1 plans to reach
 Phase 2 during normal view replacement. This is an SN-local, renewable serving
 lease, separate from the existing call-scoped QueryView reference and physical
-segment handles. Only Up accepts new tasks; Down does not become queryable.
+segment handles. Only Up accepts planning. Explicit Phase 2 scopes can also
+use Ready. Down rejects new calls.
 
 ## Configuration and renewal
 
@@ -66,10 +67,12 @@ new acquisition even if the timer callback has been delayed. A request already
 holding a call reference can finish deriving handles. The timed lease and
 reference count are both required to be exhausted before normal Down.
 
-Phase 2's internal lease acquisition copies only metadata, without snapshotting
-the QN/SN topology. Phase 1 and the public snapshot acquisition APIs still return
-an owned full view. Both paths share the same state checks, reference accounting,
-renewal and release logic; omitting the unused topology changes no lease behavior.
+Phase 2 copies only metadata. An exact Ready View can execute a plan while
+the writer's Up publication is in flight. Its reference never starts or extends
+timed retention. Ready may proceed directly to Down, but Dropping defers
+resource release until all call references drain. If Ready becomes Up first,
+the same reference participates in the normal pending Down check.
+Public snapshot acquisition, planning and handoff still require Up.
 
 ## Reference ownership and completion
 
@@ -87,7 +90,8 @@ persisted. The clock uses Go's monotonic time component. A crash or WAL ownershi
 change invalidates the continuity guarantee; callers retry through existing
 view/WAL errors. Recovery rebuilds persisted views as UpRecovering without a
 new lease; Coord re-delivers its desired state. Queries for a recovering view
-wait on local state notifications with the caller context. Recovery completion,
+wait on local state notifications under the caller context and, on RO, the
+per-RPC readiness budget. Recovery completion,
 failure, teardown and shutdown wake waiters to recheck state; waiting alone does
 not grant a serving lease.
 

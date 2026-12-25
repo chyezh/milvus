@@ -47,7 +47,7 @@ func pushLeaseDown(h *SNQueryViewHandler, reports *reportCollector) {
 func TestExecutionLeaseDoesNotSnapshotTopology(t *testing.T) {
 	h, shard, entry, _, reports := leasedUpView(t, time.Minute)
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
-	lease, err := h.acquireUpView(context.Background(), shard.shardID, version, false)
+	lease, err := h.acquireView(t.Context(), t.Context(), shard.shardID, version, true)
 	require.NoError(t, err)
 	defer lease.Release()
 	require.Nil(t, lease.View)
@@ -284,7 +284,7 @@ func TestServingLeaseCancelledAndMissingAcquisitionDoesNotRenew(t *testing.T) {
 	version := newPreparingSNView(1).QueryViewKey().QueryViewVersion
 	_, err := h.AcquireUpView(ctx, shard.shardID, version)
 	require.ErrorIs(t, err, context.Canceled)
-	_, err = shard.acquireUpView(ctx, version, false)
+	_, err = shard.acquireView(ctx, ctx, version, true)
 	require.ErrorIs(t, err, context.Canceled)
 	_, err = h.AcquireLatestUpView(ctx, shard.shardID)
 	require.ErrorIs(t, err, context.Canceled)
@@ -312,6 +312,8 @@ func TestPreemptServingLeaseWithdrawsAdmissionAndDrainsCalls(t *testing.T) {
 	require.True(t, entry.leaseExpireAt.IsZero())
 	require.Nil(t, entry.downTimer)
 	require.Equal(t, qviews.QueryViewStateUp, entry.sm.State(), "active reference still protects Down completion")
+	_, err = h.OpenScope(t.Context(), viewquery.ReadScope{ShardID: shard.shardID, Version: lease.Version})
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
 	_, err = h.AcquireUpView(t.Context(), shard.shardID, lease.Version)
 	require.Error(t, err)
 	_, err = h.AcquireLatestUpView(t.Context(), shard.shardID)

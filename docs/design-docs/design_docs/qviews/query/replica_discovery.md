@@ -43,7 +43,7 @@ servable replica. When a matching UpRecovering entry requires waiting, state
 notifications from every candidate are observed, including a preparing replica
 that becomes Up later. Membership notifications also wake requests when another
 replica joins or leaves. RW waits use the caller context. RO recovery waits
-also have a one-second budget starting at the first wait. Notifications do
+share the [Phase 1 readiness deadline](query_plan.md#ro-readiness-budget) set at RPC entry. Notifications do
 not restart it. Expiry with a live caller returns `NotPrimary`, allowing
 the next WAL route to serve the request. Selection never scans unrelated collections
 and never acquires a shard mutex while holding the handler mutex.

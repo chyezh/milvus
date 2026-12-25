@@ -9,21 +9,46 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v3/commonpb"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/queryplan/provider"
+	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/snview"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
+	"github.com/milvus-io/milvus/pkg/v3/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v3/util/typeutil"
 )
 
 var _ provider.QueryPlanProvider = (*roWALAdaptorImpl)(nil)
 
-// Bound replica readiness waits without shortening the caller's execution deadline.
-var roQueryPlanWaitBudget = time.Second
+// Only RW uses the zero time. A zero budget gives RO an immediate deadline.
+func roWALWaitDeadline(ctx context.Context) time.Time {
+	budget := roWALWaitBudget(ctx)
+	return time.Now().Add(budget)
+}
+
+// Reserve at least half of the caller's remaining time for fallback and execution.
+func roWALWaitBudget(ctx context.Context) time.Duration {
+	cfg := paramtable.Get()
+	multiplier := cfg.QueryViewCfg.ROWaitTimeTickMultiplier.GetAsFloat()
+	tickInterval := cfg.ProxyCfg.TimeTickInterval.GetAsDuration(time.Millisecond)
+	if multiplier <= 0 || tickInterval <= 0 {
+		return 0
+	}
+	configured := time.Duration(multiplier * float64(tickInterval))
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0
+		}
+		return min(configured, remaining/2)
+	}
+	return configured
+}
 
 func (w *roWALAdaptorImpl) GetMVCCTimestamp(context.Context, *viewpb.GetMVCCTimestampRequest) (*viewpb.GetMVCCTimestampResponse, error) {
 	return nil, viewerror.NewNotPrimaryError("wal %s is not primary", w.Channel().String())
 }
 
 func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQueryPlanRequest) (response *viewpb.GetQueryPlanResponse, err error) {
+	waitDeadline := roWALWaitDeadline(ctx)
 	totalTimer := planTotal.Begin()
 	defer totalTimer.EndError(&err)
 	if level, ok := req.GetMvcc().(*viewpb.GetQueryPlanRequest_ConsistencyLevel); ok && level.ConsistencyLevel == commonpb.ConsistencyLevel_Strong {
@@ -41,9 +66,12 @@ func (w *roWALAdaptorImpl) GetQueryPlan(ctx context.Context, req *viewpb.GetQuer
 			return nil, err
 		}
 		planner := queryPlanner{
-			views: w.readViews, resources: w.readQueries, resolve: w.resolveQueryPlanMVCC,
-			recoveryWaitBudget: roQueryPlanWaitBudget,
-			skipFeedback:       true,
+			views: w.readViews, resources: w.readQueries,
+			resolve: func(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string) (*viewpb.QueryPlanMVCC, error) {
+				return w.resolveQueryPlanMVCC(ctx, req, vc, waitDeadline)
+			},
+			roWaitDeadline: waitDeadline,
+			skipFeedback:   true,
 		}
 		return planner.plan(ctx, req, w)
 	})
@@ -96,20 +124,25 @@ func (w *roWALAdaptorImpl) admitQueryPlanMVCC(req *viewpb.GetQueryPlanRequest, v
 	return floor, barrier, nil
 }
 
-func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string) (*viewpb.QueryPlanMVCC, error) {
+func (w *roWALAdaptorImpl) resolveQueryPlanMVCC(ctx context.Context, req *viewpb.GetQueryPlanRequest, vc string, waitDeadline time.Time) (*viewpb.QueryPlanMVCC, error) {
 	floor, barrier, err := w.admitQueryPlanMVCC(req, vc)
 	if err != nil {
 		return nil, err
 	}
 	if floor > 0 {
-		waitCtx, cancel := context.WithTimeout(ctx, roQueryPlanWaitBudget)
+		waitCtx := ctx
+		if w.replicaBuffer.Through() < floor {
+			var cancel context.CancelFunc
+			waitCtx, cancel = snview.WithROWaitDeadline(ctx, waitDeadline)
+			defer cancel()
+		}
+		// WaitThrough checks EOF even on the already-covered fast path.
 		err := w.replicaBuffer.WaitThrough(waitCtx, floor)
-		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if errors.Is(err, context.DeadlineExceeded) {
+			if errors.Is(err, context.DeadlineExceeded) && snview.ROWaitExpired(waitCtx) {
 				return nil, viewerror.NewNotPrimaryError("query replica has not reached %d for %s", floor, vc)
 			}
 			if errors.Is(err, io.EOF) {

@@ -26,6 +26,7 @@ import (
 	"github.com/milvus-io/milvus/internal/views/qviews"
 	"github.com/milvus-io/milvus/internal/views/viewerror"
 	"github.com/milvus-io/milvus/internal/views/viewquery"
+	"github.com/milvus-io/milvus/internal/views/worknode/handler"
 	"github.com/milvus-io/milvus/pkg/v3/proto/messagespb"
 	"github.com/milvus-io/milvus/pkg/v3/proto/viewpb"
 	"github.com/milvus-io/milvus/pkg/v3/streaming/util/message"
@@ -99,25 +100,24 @@ func TestROPhase2ScopeBudget(t *testing.T) {
 		opened, err := r.OpenScope(ctx, scope)
 		require.NoError(t, err)
 		require.Equal(t, 30*time.Millisecond, time.Since(start))
-		time.Sleep(2 * roPhase2ScopeWaitBudget)
+		time.Sleep(2 * roWALWaitBudget(ctx))
 		pinned, err := opened.Pin(ctx, nil)
 		require.NoError(t, err)
 		require.Empty(t, pinned.Segments)
 		pinned.Release()
 		opened.Release()
 
-		// The first 40ms spent waiting for the physical prefix leave only
-		// 10ms to wait for the transforming watermark.
+		// Time spent waiting for the physical prefix reduces the visibility wait.
 		scope = phase2Scope(10, 20)
 		start = time.Now()
 		time.AfterFunc(40*time.Millisecond, func() { r.replicaBuffer.Observe(nil, 20) })
 		_, err = r.OpenScope(ctx, scope)
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
-		require.Equal(t, roPhase2ScopeWaitBudget, time.Since(start))
+		require.Equal(t, roWALWaitBudget(ctx), time.Since(start))
 
 		// The RW shares this reader and can wait past the RO deadline.
 		writer := &walAdaptorImpl{readSide: r}
-		time.AfterFunc(2*roPhase2ScopeWaitBudget, func() { advance(20) })
+		time.AfterFunc(2*roWALWaitBudget(ctx), func() { advance(20) })
 		opened, err = writer.OpenScope(ctx, scope)
 		require.NoError(t, err)
 		opened.Release()
@@ -160,6 +160,10 @@ func TestROPhase2ScopeErrors(t *testing.T) {
 		scope = phase2Scope(1, 2)
 		short, cancel := context.WithTimeout(ctx, time.Millisecond)
 		defer cancel()
+		_, err = r.OpenScope(short, scope)
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+		require.NoError(t, short.Err())
+		<-short.Done()
 		_, err = r.OpenScope(short, scope)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		canceled, stop := context.WithCancel(ctx)
@@ -271,4 +275,50 @@ func TestStrongPhase2ReplicaData(t *testing.T) {
 	b = a
 	check(old, 8)
 	check(next)
+}
+
+func TestROScopeZeroBudgetAndReady(t *testing.T) {
+	multiplier := &paramtable.Get().QueryViewCfg.ROWaitTimeTickMultiplier
+	defer multiplier.SwapTempValue(multiplier.SwapTempValue("0"))
+	synctest.Test(t, func(t *testing.T) {
+		r, _, ready := phase2Readers(t)(nil)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		scope := phase2Scope(1, 1)
+		reject := func(s viewquery.ReadScope) {
+			t.Helper()
+			_, err := r.OpenScope(ctx, s)
+			require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+			require.Equal(t, start, time.Now())
+		}
+		reject(scope) // UpRecovering
+		ready()
+		reject(phase2Scope(2, 1)) // scanner behind
+		r.replicaBuffer.Observe(nil, 2)
+		reject(phase2Scope(2, 1)) // growing behind
+		reject(phase2Scope(1, 2)) // transform behind
+		opened, err := r.OpenScope(ctx, scope)
+		require.NoError(t, err)
+		opened.Release()
+
+		res := struct {
+			*queryShutdownTestResMgr
+			snview.QueryRuntimeProvider
+		}{newQueryShutdownTestResMgr(nil), r.readQueries}
+		r.readViews = snview.RecoverPChannelSNQueryViewHandler(r.availableCtx, "p", nil, res, nil)
+		defer r.readViews.CloseForHandoff()
+		v := newQueryShutdownTestView(replicaVC, 1, viewpb.QueryViewState_QueryViewStatePreparing)
+		v.Meta.SchemaVersion = 1
+		r.readViews.ApplyViews([]handler.ApplyView{{View: qviews.NewQueryViewAtWorkNodeFromProto(v)}})
+		reject(scope)
+		resource, ok := res.getAcquired(viewKey(v))
+		require.True(t, ok)
+		resource.OnReady()
+		opened, err = r.OpenScope(ctx, scope)
+		require.NoError(t, err)
+		opened.Release()
+		require.Equal(t, start, time.Now())
+		r.lifetime.Wait()
+	})
 }

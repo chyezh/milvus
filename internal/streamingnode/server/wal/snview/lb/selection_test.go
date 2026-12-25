@@ -474,7 +474,7 @@ func TestRecoveryWait(t *testing.T) {
 					publish = f.prepare(2, 1)
 				}
 				if event == "budget" {
-					f.route.RecoveryWaitBudget = time.Second
+					f.route.RecoveryWaitDeadline = time.Now().Add(time.Second)
 				}
 				start := time.Now()
 				ctx, cancel := context.WithCancel(t.Context())

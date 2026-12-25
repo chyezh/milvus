@@ -138,6 +138,95 @@ func TestWALGroupOverload(t *testing.T) {
 	require.False(t, contextutil.IsWALGroupOverload(merr.ErrServiceTooManyRequests))
 }
 
+func TestWALGroupMixedOverload(t *testing.T) {
+	overload := viewerror.ConvertViewError("busy", viewerror.NewGRPCStatusFromError(merr.ErrServiceTooManyRequests).Err())
+	lag := viewerror.NewNotPrimaryError("ro wal phase2 scope wait timed out")
+	for _, tc := range []struct {
+		name    string
+		roErr   error
+		wantLag bool
+	}{
+		{"not primary", viewerror.ConvertViewError("query", viewerror.NewGRPCStatusFromError(lag).Err()), true},
+		{"missing", viewerror.NewViewNotFound("missing"), true},
+		{"invalidated", viewerror.NewViewInvalidated("retired"), true},
+		{"shutdown", viewerror.NewOnShutdownError("closing"), false},
+		{"unavailable", status.Error(codes.Unavailable, "down"), false},
+		{"excluded", viewerror.NewAllCandidatesExcluded(), false},
+		{"not ready", picker.ErrSubConnNotReady, false},
+		{"not found", picker.ErrSubConnNotExist, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := queryTestRoutes()[:2]
+			var attempts []int64
+			fail := func(ctx context.Context) error {
+				id, ok := contextutil.GetPickServerID(ctx)
+				require.True(t, ok)
+				attempts = append(attempts, id)
+				if id == routes[0].Node.ServerID {
+					return overload
+				}
+				return tc.roErr
+			}
+			owner := newTestHandlerClient(&fakeQueryPlanServiceClient{
+				getQueryPlan: func(ctx context.Context, _ *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+					return nil, fail(ctx)
+				},
+			}, &fakeViewQueryServiceClient{
+				searchOnView: func(ctx context.Context, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+					return nil, fail(ctx)
+				},
+				queryOnView: func(ctx context.Context, _ *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+					return nil, fail(ctx)
+				},
+				queryOnViewStream: func(ctx context.Context) (viewpb.ViewQueryService_QueryOnViewStreamClient, error) {
+					return &fakeQueryOnViewClientStream{ctx: ctx}, nil
+				},
+			}, nil)
+			defer mockey.Mock((*fakeQueryOnViewClientStream).Recv).To(func(s *fakeQueryOnViewClientStream) (*viewpb.QueryOnViewStreamResponse, error) {
+				return nil, fail(s.ctx)
+			}).Build().UnPatch()
+			owner.watcher = fakeAssignmentWatcher{replicas: routes}
+			client := owner.QueryViewClient()
+			ctx := contextutil.WithQueryWALReplica(t.Context(), &routes[0])
+			check := func(err error, order ...int64) {
+				t.Helper()
+				require.Equal(t, order, attempts)
+				attempts = nil
+				if tc.wantLag {
+					require.Same(t, tc.roErr, err)
+					require.False(t, contextutil.IsWALGroupOverload(err))
+					require.NotErrorIs(t, err, merr.ErrServiceTooManyRequests)
+				} else {
+					require.True(t, contextutil.IsWALGroupOverload(err))
+					require.ErrorIs(t, err, merr.ErrServiceTooManyRequests)
+				}
+			}
+			_, err := client.GetQueryPlan(ctx, "p0_1v0", &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: 10}})
+			check(err, 1, 2)
+			_, err = client.SearchOnView(ctx, routes[0].Channel, &viewpb.SearchOnViewRequest{})
+			check(err, 1, 2)
+			_, err = client.QueryOnView(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
+			check(err, 2, 1)
+			_, err = client.QueryOnViewStream(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
+			check(err, 1, 2)
+		})
+	}
+}
+
+func TestRemovedWALSourceOverridesOverload(t *testing.T) {
+	routes := queryTestRoutes()
+	owner := newTestHandlerClient(nil, &fakeViewQueryServiceClient{
+		queryOnView: func(context.Context, *viewpb.QueryOnViewRequest) (*viewpb.QueryOnViewResponse, error) {
+			return nil, merr.ErrServiceTooManyRequests
+		},
+	}, nil)
+	owner.watcher = fakeAssignmentWatcher{replicas: routes[1:]}
+	ctx := contextutil.WithQueryWALReplica(t.Context(), &routes[0])
+	_, err := owner.QueryViewClient().QueryOnView(ctx, routes[0].Channel, &viewpb.QueryOnViewRequest{})
+	require.True(t, viewerror.AsViewError(err).IsViewInvalidated())
+	require.False(t, contextutil.IsWALGroupOverload(err))
+}
+
 func TestWALWorkerStreamCommit(t *testing.T) {
 	down := status.Error(codes.Unavailable, "lost")
 	lag := viewerror.NewNotPrimaryError("lag")

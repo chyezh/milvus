@@ -186,10 +186,9 @@ func (b *QueryViewLB) Acquire(ctx context.Context, req RouteRequest, skipped map
 		if candidates.Changed != nil {
 			waits = append(waits, receive(candidates.Changed))
 		}
-		// Start the budget only on the first recovery wait. Membership or
-		// candidate changes must not restart it.
-		if req.RecoveryWaitBudget > 0 && cancel == nil {
-			waitCtx, cancel = context.WithTimeout(ctx, req.RecoveryWaitBudget)
+		// Only bound recovery, using the same deadline across admission retries.
+		if !req.RecoveryWaitDeadline.IsZero() && cancel == nil {
+			waitCtx, cancel = context.WithDeadline(ctx, req.RecoveryWaitDeadline)
 			defer cancel()
 		}
 		reflect.Select(append(waits, receive(waitCtx.Done())))

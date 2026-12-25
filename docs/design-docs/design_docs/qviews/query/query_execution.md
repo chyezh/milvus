@@ -9,11 +9,11 @@ ViewQueryServiceClient.
 
 ## StreamingNode task acquisition
 
-`SNQueryViewHandler` acquires the exact plan version in Up state. UpRecovering
-waits for local state-change notifications with the caller context; missing or
-invalidated views return the established View error. An accessed Up view renews
-its [serving lease](../query_view_lease.md). Phase 2 borrows metadata without
-copying a topology it does not use.
+`SNQueryViewHandler` acquires the exact plan version in Ready or Up.
+Ready grants a call reference without timed retention. Up renews the
+[serving lease](../query_view_lease.md). UpRecovering waits for local state
+changes under the role-specific deadline. Missing or invalidated Views return
+the established View error. Phase 2 copies only the metadata.
 
 The handler validates the request's schema version against the leased View,
 waits for the fixed Growing/Transform frontiers, and resolves the View's partition
@@ -89,12 +89,12 @@ deadlines retain their existing meaning.
 
 On an RO WAL replica, Phase 2 `roWALAdaptorImpl.OpenScope` (covering Strong,
 non-Strong, and retained-plan requery) bounds local View readiness,
-`WaitThrough(max(G, T))`, and `WaitMVCCVisible(G, T)` under one short
-`roScopeWaitBudget` (default 30–50 ms, bounded by `ctx`, and never leaking into
-`Pin` or native execution). RW entry (`walAdaptorImpl.OpenScope`) passes
-`waitBudget = 0` when delegating to `w.readSide`, preserving full caller `ctx`
-bounds. If an RO lacks the exact Up View or the budget expires while the caller
-is live, RO returns `VIEW_CODE_NOT_PRIMARY` (never `VIEW_CODE_VIEW_INVALIDATED`),
+`WaitThrough(max(G, T))`, and `WaitMVCCVisible(G, T)` under one
+[RO readiness deadline](query_plan.md#ro-readiness-budget). RW entry uses the
+caller context even when delegating to the physical reader. `Pin` and native
+execution keep the caller context. If an RO lacks an eligible Ready or Up
+View or the budget expires while the caller is live, RO returns
+`VIEW_CODE_NOT_PRIMARY`,
 allowing Layer 1-A `WALReplicaExecutor` to jump directly to `sourceWAL` without
 canceling sibling QueryNode workers. Reader shutdown preserves
 `VIEW_CODE_ON_SHUTDOWN`, and schema mismatches use `VIEW_CODE_STALE_QUERY_SCHEMA`.
@@ -396,7 +396,7 @@ WAL state:
 
 ```text
 SNQueryViewHandler
-  -> selected Up QueryView ref
+  -> exact Ready or Up QueryView ref
   -> PChannelRecoveryManager / VChannelRecoveryModule / QueryRuntime
   -> growing runtime visibility
   -> concrete SN segment tasks

@@ -34,17 +34,17 @@ Before recovery, Coord validates the legacy assignments under `streamingcoord-me
 
 AssignmentDiscover still supplies replication configuration, StreamingVersion, control version and existing error feedback. Its response fields 2 (assignments) and 3 (cchannel) retire from client route discovery. The selected SN chooses an eligible local QueryView. Reject old connections to a replaced instance by ID.
 
-Strong Phase 1 planning and `GetMVCCTimestamp` require the current RW and its writer term. Non-Strong Phase 1 planning rotates evenly among healthy RW and RO replicas using WALReplicaID. A Customized request with a valid timestamp B uses `barrier_mvcc` to read at B on the selected replica. The client records the planning NodeID and WALReplicaID (`sourceWAL`) with its shard plan as fallback, and routes Phase 2 WAL operations (for Search, Retrieve, worker-stream pre-first-chunk, and retained requery, across both Strong and non-Strong plans) uniformly across healthy RW and RO replicas of the PChannel via Layer 1-A `WALReplicaExecutor`, while sending sealed work to the QNs selected by the plan. Each target SN checks physical instance identity, view version and MVCC. An RO whose view or MVCC coverage cannot satisfy the plan within `roScopeWaitBudget` returns `NotPrimary`, causing `WALReplicaExecutor` to jump directly to `sourceWAL` with zero backoff (at most one RO wait) without canceling sibling QNs; only if `sourceWAL` itself is absent, unavailable, or overloaded does it try remaining healthy WAL replicas. Only if `sourceWAL` invalidates the view or all WAL candidates fail does the client discard partial shard results and replan. Retained-plan QN unavailability or SN group exhaustion triggers a Layer 3 outer retry of the parent operation carrying `failedNodes`.
+Strong Phase 1 planning and `GetMVCCTimestamp` require the current RW and its writer term. Non-Strong Phase 1 planning rotates evenly among healthy RW and RO replicas using WALReplicaID. A Customized request with a valid timestamp B uses `barrier_mvcc` to read at B on the selected replica. The client records the planning NodeID and WALReplicaID (`sourceWAL`) with its shard plan as fallback, and routes Phase 2 WAL operations (for Search, Retrieve, worker-stream pre-first-chunk, and retained requery, across both Strong and non-Strong plans) uniformly across healthy RW and RO replicas of the PChannel via Layer 1-A `WALReplicaExecutor`, while sending sealed work to the QNs selected by the plan. Each target SN checks physical instance identity, view version and MVCC. An RO whose view or MVCC coverage cannot satisfy the plan within the RO readiness budget returns `NotPrimary`, causing `WALReplicaExecutor` to jump directly to `sourceWAL` with zero backoff (at most one RO wait) without canceling sibling QNs; only if `sourceWAL` itself is absent, unavailable, or overloaded does it try remaining healthy WAL replicas. Only if `sourceWAL` invalidates the view or all WAL candidates fail does the client discard partial shard results and replan. Retained-plan QN unavailability or SN group exhaustion triggers a Layer 3 outer retry of the parent operation carrying `failedNodes`.
 
 The legacy upgrade-only access_mode, Assign/Remove workflow and its dedicated types retire from this design. CollectStatus can continue to provide node metrics.
 
-RO Phase 1 planning allows up to one second each for local QueryView recovery,
-physical coverage of a Session or scalar barrier floor and runtime visibility
-of the selected MVCC pair. An explicit pair sets the physical floor to its
-larger frontier. Eventually and Bounded skip the floor wait. RO Phase 2
-execution (`roWALAdaptorImpl.OpenScope`, including Strong plans) uses a shorter
-combined `roScopeWaitBudget` (default 30–50 ms, bounded by caller `ctx`, never
-applied to RW `walAdaptorImpl.OpenScope` delegation or subsequent `Pin`/execution)
+Each RO RPC uses the [readiness budget](../qviews/query/query_plan.md#ro-readiness-budget)
+of `queryView.roWaitTimeTickMultiplier × proxy.timeTickInterval`, capped at
+half the remaining caller time when available. Phase 1 shares one deadline
+across View recovery, physical coverage and MVCC visibility. Explicit pairs
+use their larger frontier as the floor. Eventually and Bounded skip the floor
+wait. RO Phase 2 `OpenScope` uses a fresh deadline for coverage, recovery and
+visibility of the exact Ready or Up View. It accepts Strong plans
 without gating on the periodic `writerPersistedTimeTick` heartbeat. If any RO
 wait expires while the caller is active, the RO returns `NotPrimary` (never
 `ViewInvalidated`). In Phase 2, `WALReplicaExecutor` jumps directly to
@@ -84,7 +84,7 @@ observed persisted TimeTick W (zero before the first sample) gates only the
 decision to wait. Disconnect clears freshness but retains W. Before View
 selection and again at MVCC resolution, `through < floor && W < floor`
 immediately returns `NotPrimary`. For `through < floor <= W`, the scanner
-has up to one second to catch up. W never advances local `through` or
+has the remaining Phase 1 budget to catch up. W never advances local `through` or
 substitutes for physical coverage. Buffer release and writer handoff remain
 independent of this sample.
 

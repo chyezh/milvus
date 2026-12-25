@@ -87,7 +87,7 @@ func TestROQueryPlanLiveTransformVisibility(t *testing.T) {
 	}
 	ro.replicaBuffer.Observe(batch, 140)
 	for _, b := range []uint64{110, 130, 140} {
-		pair, err := ro.resolveQueryPlanMVCC(ctx, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: b}}, replicaVC)
+		pair, err := ro.resolveQueryPlanMVCC(ctx, &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_BarrierMvcc{BarrierMvcc: b}}, replicaVC, roWALWaitDeadline(ctx))
 		require.NoError(t, err)
 		require.Equal(t, min(b, 120), pair.GrowingTimetick)
 		require.EqualValues(t, 100, pair.TransformingTimetick)
@@ -158,7 +158,7 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		check := func(serve bool) {
 			t.Helper()
 			start := time.Now()
-			pair, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC)
+			pair, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC, roWALWaitDeadline(t.Context()))
 			require.Zero(t, time.Since(start))
 			if serve {
 				require.NoError(t, err)
@@ -210,9 +210,9 @@ func TestROQueryPlanBoundedReadiness(t *testing.T) {
 		req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: through + 1}}
 		w.observeWriterPersistedTimeTick(3, through+1)
 		start := time.Now()
-		_, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC)
+		_, err := w.resolveQueryPlanMVCC(t.Context(), req, replicaVC, roWALWaitDeadline(t.Context()))
 		require.True(t, viewerror.AsViewError(err).IsNotPrimary())
-		require.Equal(t, time.Second, time.Since(start))
+		require.Equal(t, 800*time.Millisecond, time.Since(start))
 	})
 }
 
@@ -224,34 +224,34 @@ func TestROQueryPlanAdmission(t *testing.T) {
 	req := &viewpb.GetQueryPlanRequest{Vchannel: replicaVC, Mvcc: &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Strong}}
 	_, err = w.GetQueryPlan(ctx, req)
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
-	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 	req.Mvcc = nil
-	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_BarrierMvcc{}
-	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel(-1)}
 	_, err = w.GetQueryPlan(ctx, req)
 	require.Equal(t, viewpb.ViewCode_VIEW_CODE_UNKNOWN, viewerror.AsViewError(err).Code)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Eventually}
-	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
-	_, err = newQueryReader(t, 0).resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = newQueryReader(t, 0).resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.True(t, viewerror.AsViewError(err).IsNotPrimary())
 	w.replicaBuffer.Observe([]message.ImmutableMessage{newScannerTestMessage(t, 101, "", message.MessageTypeRecoveryBarrier, true)}, 101)
 	req.Request = &viewpb.GetQueryPlanRequest_LegacySearchRequest{LegacySearchRequest: &internalpb.SearchRequest{GuaranteeTimestamp: 1}}
-	snap, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	snap, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.NoError(t, err)
 	require.EqualValues(t, 101, snap.GrowingTimetick)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Customized}
-	custom, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	custom, err := w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.NoError(t, err)
 	require.Equal(t, snap, custom)
 	req.Mvcc = &viewpb.GetQueryPlanRequest_ConsistencyLevel{ConsistencyLevel: commonpb.ConsistencyLevel_Session}
 	w.replicaBuffer.Close()
-	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+	_, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 	require.True(t, viewerror.AsViewError(err).IsOnShutdown())
 	w.readQueries = nil
 	_, err = w.GetQueryPlan(ctx, req)
@@ -308,7 +308,7 @@ func TestROQueryPlanFastReject(t *testing.T) {
 				_, err := w.GetQueryPlan(t.Context(), tc.req)
 				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
 				require.Zero(t, time.Since(start))
-				_, err = w.resolveQueryPlanMVCC(t.Context(), tc.req, replicaVC)
+				_, err = w.resolveQueryPlanMVCC(t.Context(), tc.req, replicaVC, roWALWaitDeadline(t.Context()))
 				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
 				require.Zero(t, time.Since(start))
 				require.Zero(t, selection.Times())
@@ -368,7 +368,7 @@ func TestROQueryPlanWaitThrough(t *testing.T) {
 				if mode == "Caller" || mode == "Shutdown" {
 					_, err = w.GetQueryPlan(ctx, req)
 				} else {
-					pair, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC)
+					pair, err = w.resolveQueryPlanMVCC(ctx, req, replicaVC, roWALWaitDeadline(ctx))
 				}
 				done <- err
 			}()
@@ -440,12 +440,15 @@ func TestROQueryPlanReadinessBudget(t *testing.T) {
 				_, err := w.GetQueryPlan(ctx, req)
 				require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
 				require.NoError(t, ctx.Err())
-				require.Equal(t, time.Second, time.Since(start))
+				require.Equal(t, 800*time.Millisecond, time.Since(start))
 
+				shortStart := time.Now()
 				short, stop := context.WithTimeout(ctx, time.Millisecond)
 				defer stop()
 				_, err = w.GetQueryPlan(short, req)
-				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.True(t, viewerror.AsViewError(err).IsNotPrimary())
+				require.NoError(t, short.Err())
+				require.Equal(t, 500*time.Microsecond, time.Since(shortStart))
 				done := make(chan error, 1)
 				go func() {
 					_, err := w.GetQueryPlan(ctx, req)
@@ -464,7 +467,7 @@ func TestROQueryPlanSelection(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		w := newQueryReader(t, 0)
 		zero := &viewpb.QueryPlanMVCC{}
-		pair, err := w.resolveQueryPlanMVCC(t.Context(), &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: zero}}, replicaVC)
+		pair, err := w.resolveQueryPlanMVCC(t.Context(), &viewpb.GetQueryPlanRequest{Mvcc: &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: zero}}, replicaVC, roWALWaitDeadline(t.Context()))
 		require.NoError(t, err)
 		require.Same(t, zero, pair)
 		defer mockey.Mock((*snview.SNQueryViewHandler).ListCandidates).Return(lb.Candidates{Shards: []qviews.ShardID{{VChannel: replicaVC, ReplicaID: 1}, {VChannel: replicaVC, ReplicaID: 2}}}, nil).Build().UnPatch()
@@ -614,4 +617,105 @@ func TestROQueryPlanFollowWriterBaseline(t *testing.T) {
 	require.True(t, ok)
 	require.EqualValues(t, 250, pair.GrowingTimetick)
 	require.EqualValues(t, 250, pair.TransformingTimetick)
+}
+
+func TestROWALWaitBudget(t *testing.T) {
+	cfg := paramtable.Get()
+	multiplier := &cfg.QueryViewCfg.ROWaitTimeTickMultiplier
+	tick := &cfg.ProxyCfg.TimeTickInterval
+	require.Equal(t, 4.0, multiplier.GetAsFloat())
+	require.Equal(t, 200*time.Millisecond, tick.GetAsDuration(time.Millisecond))
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		require.Equal(t, 800*time.Millisecond, roWALWaitBudget(ctx))
+		for timeout, want := range map[time.Duration]time.Duration{
+			10 * time.Second:       800 * time.Millisecond,
+			400 * time.Millisecond: 200 * time.Millisecond,
+			100 * time.Millisecond: 50 * time.Millisecond,
+			time.Nanosecond:        0,
+			-time.Millisecond:      0,
+		} {
+			caller, cancel := context.WithTimeout(ctx, timeout)
+			require.Equal(t, want, roWALWaitBudget(caller))
+			cancel()
+		}
+		defer multiplier.SwapTempValue(multiplier.SwapTempValue("2"))
+		require.Equal(t, 400*time.Millisecond, roWALWaitBudget(ctx))
+		multiplier.SwapTempValue("0")
+		require.Zero(t, roWALWaitBudget(ctx))
+		multiplier.SwapTempValue("-1")
+		require.Zero(t, roWALWaitBudget(ctx))
+		multiplier.SwapTempValue("0.5")
+		require.Equal(t, 100*time.Millisecond, roWALWaitBudget(ctx))
+		defer tick.SwapTempValue(tick.SwapTempValue("0"))
+		require.Zero(t, roWALWaitBudget(ctx))
+	})
+}
+
+func TestROQueryPlanSharesDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w, _, ready := phase2Readers(t)(nil)
+		w.observeWriterPersistedTimeTick(1, 20)
+		runtime := &queryresource.ReadRuntime{QueryRuntime: queryresource.NewQueryRuntime()}
+		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
+		var waited time.Duration
+		defer mockey.Mock((*queryresource.QueryRuntime).WaitMVCCVisible).To(func(_ *queryresource.QueryRuntime, ctx context.Context, _, _ uint64) error {
+			start := time.Now()
+			<-ctx.Done()
+			waited = time.Since(start)
+			return ctx.Err()
+		}).Build().UnPatch()
+		req := &viewpb.GetQueryPlanRequest{
+			Vchannel: replicaVC,
+			Mvcc:     &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: phase2Scope(20, 10).MVCC},
+			Request:  &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}},
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 400*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		time.AfterFunc(50*time.Millisecond, ready)
+		time.AfterFunc(120*time.Millisecond, func() { w.replicaBuffer.Observe(nil, 20) })
+		_, err := w.GetQueryPlan(ctx, req)
+		require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+		require.Equal(t, 80*time.Millisecond, waited)
+		require.Equal(t, 200*time.Millisecond, time.Since(start))
+		require.NoError(t, ctx.Err())
+	})
+}
+
+func TestROQueryPlanZeroBudget(t *testing.T) {
+	multiplier := &paramtable.Get().QueryViewCfg.ROWaitTimeTickMultiplier
+	defer multiplier.SwapTempValue(multiplier.SwapTempValue("0"))
+	synctest.Test(t, func(t *testing.T) {
+		w, _, ready := phase2Readers(t)(nil)
+		w.observeWriterPersistedTimeTick(1, 2)
+		local, ok := w.readQueries.QueryRuntime(qviews.QueryViewKey{})
+		require.True(t, ok)
+		runtime := &queryresource.ReadRuntime{QueryRuntime: local.(*queryresource.QueryRuntime)}
+		defer mockey.Mock((*vchannel.ReplicaQueries).GetQueryReadRuntime).Return(runtime, true).Build().UnPatch()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start := time.Now()
+		req := &viewpb.GetQueryPlanRequest{
+			Vchannel: replicaVC,
+			Mvcc:     &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: phase2Scope(2, 1).MVCC},
+			Request:  &viewpb.GetQueryPlanRequest_StatisticsRequest{StatisticsRequest: &viewpb.StatisticsRequest{}},
+		}
+		reject := func() {
+			t.Helper()
+			_, err := w.GetQueryPlan(ctx, req)
+			require.True(t, viewerror.AsViewError(err).IsNotPrimary(), "%v", err)
+			require.Equal(t, start, time.Now())
+		}
+		reject() // View recovery
+		ready()
+		reject() // Physical coverage
+		w.replicaBuffer.Observe(nil, 2)
+		reject() // Runtime visibility
+		req.Mvcc = &viewpb.GetQueryPlanRequest_QueryPlanMvcc{QueryPlanMvcc: phase2Scope(1, 1).MVCC}
+		resp, err := w.GetQueryPlan(ctx, req)
+		require.NoError(t, err)
+		require.NotNil(t, resp.Primary)
+		require.Equal(t, start, time.Now())
+	})
 }

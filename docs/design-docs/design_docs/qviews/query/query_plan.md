@@ -25,8 +25,9 @@ the View for planning and checks the final WorkNodes before inline statistics
 or timed lease renewal.
 Matching UpRecovering state waits for local recovery. Missing or unusable views
 return the existing View errors. On an RO, `QueryViewLB.Acquire` bounds the
-recovery wait to one second across candidate changes. RW recovery waits
-remain bounded by the caller and WAL lifetime.
+recovery wait by the [Phase 1 readiness deadline](#ro-readiness-budget) across
+candidate changes and admission retries. RW recovery waits remain bounded by
+the caller and WAL lifetime.
 
 Waiting is local to SN; the Coord-facing `UpRecovering` to `Up` projection is
 unchanged. WAL shutdown stops query acquisition before draining its in-flight
@@ -139,18 +140,29 @@ If the Bounded check fails or `floor > P && floor > W`, RO immediately returns
 `NotPrimary` without waiting for View recovery, pinning a View or calling
 `WaitThrough`. MVCC resolution repeats these checks because the heartbeat
 can expire during selection. A floor at or below P needs no scanner wait.
-For `P < floor <= W`, `WaitThrough` gives the scanner up to one second to
-cover the floor.
+For `P < floor <= W`, `WaitThrough` uses the remaining Phase 1 readiness budget.
 
 RO skips `viewFeedback` recording. Promotion drains the retained handler's
 previous window so the new writer counts only accesses in its own term.
 
 All plans still require the selected View's `ReadRuntime` to expose the pair
 via `WaitMVCCVisible`.
-On RO, Phase 1 visibility waits have a one-second budget; expiry with a live
-caller returns `NotPrimary` so Proxy can try another WAL. Caller cancellation,
-caller deadlines and WAL shutdown retain their existing errors. Optimization
-and RW visibility waits retain the caller's deadline.
+
+### RO readiness budget
+
+Each RO RPC samples refreshable `queryView.roWaitTimeTickMultiplier` (default
+`4`) and multiplies it by `proxy.timeTickInterval` (default `200 ms`, the WAL
+TimeTickSync interval). With a caller deadline, the budget is the smaller of
+that product and half the remaining caller time. Without one, the default is
+`800 ms`. A non-positive multiplier or interval disables waiting. Already
+caught-up replicas can still serve the request.
+
+Phase 1 fixes one absolute deadline at `GetQueryPlan` entry for View recovery,
+physical coverage and runtime visibility, including retries and mirror work.
+Expiry with a live caller returns `NotPrimary` when progress is needed.
+Caller cancellation, caller deadlines and WAL shutdown retain their errors.
+Partition resolution, optimization, worker selection and all RW waits keep
+the original caller context.
 
 ### RO Phase 2 execution (`OpenScope`) for Strong and non-Strong plans
 
@@ -159,21 +171,15 @@ Phase 2 `StreamingWorkNode` execution (`SearchOnView`, `QueryOnView`, and
 retained requery) may land on any healthy RO replica even when Phase 1 ran on
 the RW under `Strong` consistency:
 
-1. **Role-scoped wait budget (zero proto change)**: Because replica-mode RW's
-   `walAdaptorImpl.OpenScope` delegates to `w.readSide` (concrete type
-   `*roWALAdaptorImpl`), the short wait budget MUST be passed explicitly by the
-   role entrypoint rather than inferred from the reader Go type:
-   - `walAdaptorImpl.OpenScope` (RW entry) passes `waitBudget = 0` (full caller
-     `ctx`), so `sourceWAL` RW fallback is never truncated.
-   - `roWALAdaptorImpl.OpenScope` (RO entry) passes `waitBudget = roScopeWaitBudget`
-     (default 30–50 ms, bounded by caller `ctx`), covering local `(ShardID, Version)`
-     `UpRecovering` wait, physical WAL coverage `WaitThrough(max(G, T))`, and
-     runtime visibility `WaitMVCCVisible(G, T)`. The derived short-timeout `ctx`
-     applies **strictly to `OpenScope`** and is never passed into `Pin` or native
-     execution.
-   - If the RO already served Phase 1 (`sourceWAL == RO`) or an RW demoted in
-     place after Phase 1, `(G, T)` is already visible locally and `OpenScope`
-     returns in 0 ms without waiting.
+1. RO `OpenScope` computes a fresh **readiness deadline**
+   using the same rule. Physical coverage through `max(G,T)`, local
+   `UpRecovering` and runtime visibility of `(G,T)` share it. RW uses the
+   caller context even when delegating to the same physical reader. `Pin` and
+   native execution keep the caller context on both roles.
+   An exact Ready View can serve an existing plan while the writer's Up
+   publication is in flight. Its call reference protects resources through
+   pinning without extending timed retention. Up retains normal lease renewal.
+   Only Up participates in Phase 1 planning, routing and handoff.
 2. **No periodic heartbeat gate**: Phase 2 on RO does **not** compare
    `max(G, T)` against the periodic `writerPersistedTimeTick` heartbeat (which
    ticks every `gracefulTime / 2` and may trail a just-committed Strong write
@@ -189,11 +195,11 @@ the RW under `Strong` consistency:
    treated as an empty result. PK-based retained requery is replica-migratable,
    whereas row-offset materialization remains bound to its physical segment.
 4. **Phase 2 error contract (`NotPrimary` vs `ViewInvalidated`)**:
-   - On a non-source RO, local View absence/not-Up, physical instance removal,
-     or `roScopeWaitBudget` expiry while the caller is live returns
+   - On a non-source RO, a missing or unusable local View, physical instance removal,
+     or readiness budget expiry while the caller is live returns
      `VIEW_CODE_NOT_PRIMARY` — **never** `VIEW_CODE_VIEW_INVALIDATED` — so
      Layer 1-A (`WALReplicaExecutor`) jumps directly to `sourceWAL` (at most one
-     RO wait, never `K × 50ms`) without canceling sibling QueryNode work.
+     RO wait before source fallback) without canceling sibling QueryNode work.
    - Reader closure or `WaitThrough` EOF preserves `VIEW_CODE_ON_SHUTDOWN`;
      contract errors (`VIEW_CODE_STALE_QUERY_SCHEMA`, input errors, caller
      cancellation) propagate immediately without rotating across WAL replicas.

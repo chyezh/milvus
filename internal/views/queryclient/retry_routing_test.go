@@ -117,6 +117,41 @@ func TestTransientSystemFailureAvoidsOnlyImmediateReplan(t *testing.T) {
 	}
 }
 
+func TestWALReplicaLagReplansShard(t *testing.T) {
+	// Layer 1 returns the RO's lag error when the planning RW is overloaded.
+	lag := viewerror.ConvertViewError("SearchOnView", viewerror.NewGRPCStatusFromError(
+		viewerror.NewNotPrimaryError("ro wal phase2 scope wait timed out")).Err())
+	require.Equal(t, queryNodeFailure, classifyQueryError(lag))
+	retry := NewQueryRetryContext()
+	ctx := WithQueryRetryContext(t.Context(), retry)
+	var plans, calls int
+	planner := &legacyPlanClient{getQueryPlan: func(_ context.Context, vc string, req *viewpb.GetQueryPlanRequest) (*viewpb.GetQueryPlanResponse, error) {
+		plans++
+		require.Equal(t, plans > 1, req.BypassHandoff)
+		require.Empty(t, req.RoutingConstraints.ExcludedReplicaIds)
+		resp := retrySearchPlan(vc, 1, 11, false)
+		resp.Primary.Plan.WorkNodes[0].Node = &viewpb.QueryPlanWorkNode_StreamingNode{StreamingNode: &viewpb.StreamingWorkNode{Pchannel: "p"}}
+		return resp, nil
+	}}
+	service := &legacyServiceClient{searchOnView: func(_ context.Context, node qviews.WorkNode, _ *viewpb.SearchOnViewRequest) (*viewpb.SearchOnViewResponse, error) {
+		assert.Equal(t, qviews.NodeTypeStreamingNode, node.NodeType())
+		calls++
+		if calls == 1 {
+			return nil, lag
+		}
+		return &viewpb.SearchOnViewResponse{LegacyResults: &internalpb.SearchResults{Status: merr.Success()}}, nil
+	}}
+	client := newShardViewQueryClient(4, planner, service)
+	defer client.Close()
+	_, err := client.Search(ctx, retrySearchRequest())
+	require.NoError(t, err)
+	require.Equal(t, 2, plans)
+	require.Equal(t, 2, calls)
+	require.Equal(t, 2, retry.ShardAttempts(1, "p_1v0"))
+	require.Empty(t, retry.failedNodes)
+	require.Empty(t, retry.failedViews)
+}
+
 func TestOverloadSwitchIsLogicalAndNeverSwitchesWALOverload(t *testing.T) {
 	for _, scenario := range []string{"qn", "wal", "plan", "no_budget", "no_alternative", "all_excluded"} {
 		t.Run(scenario, func(t *testing.T) {

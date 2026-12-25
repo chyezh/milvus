@@ -58,10 +58,10 @@ segment concurrency, queue budgets, Search batching and pinned-read lifetime on 
   `GetMVCCTimestamp` exposes primary-WAL query frontiers. See the
   [consistency-level discussion](#13-consistency-implementation-consistency-level)
   for the current routing limits.
-- **Phase 2:** `SearchOnView` and `QueryOnView` acquire the explicit Up version,
+- **Phase 2:** `SearchOnView` and `QueryOnView` acquire the explicit Ready or Up version,
   wait for Growing/Transform MVCC, and pin segments selected by DataVersion and
-  partition scope. The [serving lease](query_view_lease.md) protects the view
-  during acquisition; handles retain resources during execution.
+  partition scope. A [call reference](query_view_lease.md) protects the View
+  during acquisition. Only Up renews timed retention. Handles retain resources during execution.
 - **Execution dependency:** SN and QN share the QueryView framework and the
   segment stages in `internal/views/sqscheduler`. The scheduler dispatches
   ready work to `internal/views/execution` using the segments pinned by each
